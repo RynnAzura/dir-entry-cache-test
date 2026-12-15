@@ -1,0 +1,380 @@
+// Barra superior flotante (4A): navegación, breadcrumb, contador, buscador en cápsula y acciones globales.
+import { Theme } from "../theme.slint";
+import { Icons } from "../icons.slint";
+import { BreadcrumbSegment } from "../types.slint";
+import { SvgIcon, ToolbarButton, ViewerToolBtn } from "../components/widgets.slint";
+
+export component TopBar inherits Rectangle {
+    in property <string> active-view: "all";
+    in property <bool> sidebar-collapsed;
+    in property <bool> has-back;
+    in property <bool> has-forward;
+    in property <string> breadcrumb;
+    in property <[BreadcrumbSegment]> breadcrumb-segments;
+    in property <int> total-files;
+    in property <string> grid-layout;
+    in property <string> sort-label;
+    in property <bool> is-syncing;
+    in-out property <string> search-query;
+    out property <bool> search-has-focus: search-input.has-focus;
+
+    callback toggle-sidebar();
+    callback navigate-back();
+    callback navigate-forward();
+    callback open-breadcrumb(string);
+    callback search-changed(string);
+    callback clear-search();
+    callback set-grid-layout(string);
+    callback cycle-sort();
+    callback sync-now();
+    callback add-folder();
+
+    public function focus-search() {
+        search-input.focus();
+    }
+
+    height: 64px;
+    background: Theme.bg-canvas;
+
+    // Barra flotante elevada
+    Rectangle {
+        x: 10px;
+        y: 10px;
+        width: max(0px, parent.width - 20px);
+        height: max(0px, parent.height - 14px);
+        background: Theme.bg-panel;
+        border-radius: Theme.radius-lg;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+
+        HorizontalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            padding-left: 10px;
+            padding-right: 10px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 10px;
+            alignment: space-between;
+
+            // Izquierda: navegación + breadcrumbs + contador
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 8px;
+                alignment: start;
+
+                HorizontalLayout {
+                    spacing: 2px;
+                    alignment: start;
+
+                    VerticalLayout {
+                        alignment: center;
+                        ViewerToolBtn {
+                            height: 32px;
+                            min-width: 32px;
+                            icon-path: Icons.menu;
+                            tooltip: root.sidebar-collapsed ? "Mostrar barra lateral" : "Ocultar barra lateral";
+                            clicked => { root.toggle-sidebar(); }
+                        }
+                    }
+
+                    if root.has-back: VerticalLayout {
+                        alignment: center;
+                        ViewerToolBtn {
+                            height: 32px;
+                            min-width: 32px;
+                            icon-path: Icons.arrow-left;
+                            tooltip: "Volver a la carpeta anterior (Alt+←)";
+                            clicked => { root.navigate-back(); }
+                        }
+                    }
+
+                    if root.has-forward: VerticalLayout {
+                        alignment: center;
+                        ViewerToolBtn {
+                            height: 32px;
+                            min-width: 32px;
+                            icon-path: Icons.arrow-right;
+                            tooltip: "Avanzar a la carpeta siguiente (Alt+→)";
+                            clicked => { root.navigate-forward(); }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 1px;
+                    height: 18px;
+                    y: (parent.height - self.height) / 2;
+                    background: Theme.border-subtle;
+                }
+
+                if root.breadcrumb-segments.length <= 1: Text {
+                    text: root.breadcrumb;
+                    color: Theme.text-primary;
+                    font-size: Theme.font-md;
+                    font-weight: 600;
+                    letter-spacing: -0.15px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    accessible-label: "Ubicación actual: " + root.breadcrumb;
+                }
+
+                if root.breadcrumb-segments.length > 1: Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    height: 34px;
+                    background: transparent;
+                    clip: true;
+
+                    HorizontalLayout {
+                        width: 100%;
+                        height: 100%;
+                        spacing: 2px;
+                        alignment: start;
+
+                        for seg[idx] in root.breadcrumb-segments: HorizontalLayout {
+                            min-width: 0px;
+                            spacing: 2px;
+                            alignment: start;
+
+                            if idx > 0: Text {
+                                text: "›";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-md;
+                                vertical-alignment: center;
+                            }
+
+                            if seg.clickable: VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    height: 28px;
+                                    max-width: 170px;
+                                    min-width: 0px;
+                                    border-radius: Theme.radius-sm;
+                                    background: bc-ta.pressed ? Theme.control-pressed : (bc-ta.has-hover ? Theme.control-hover : transparent);
+                                    animate background { duration: 100ms; easing: ease-out; }
+
+                                    accessible-role: button;
+                                    accessible-label: "Ir a " + seg.label;
+                                    accessible-action-default => { root.open-breadcrumb(seg.path); }
+
+                                    bc-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.open-breadcrumb(seg.path); }
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
+                                        Text {
+                                            text: seg.label;
+                                            color: bc-ta.has-hover ? Theme.text-bright : Theme.text-secondary;
+                                            font-size: Theme.font-base;
+                                            font-weight: 500;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !seg.clickable: HorizontalLayout {
+                                padding-left: 5px;
+                                padding-right: 4px;
+                                min-width: 0px;
+                                Text {
+                                    text: seg.label;
+                                    color: Theme.text-primary;
+                                    font-size: Theme.font-md;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.total-files > 0 && root.width >= 920px: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 24px;
+                        border-radius: Theme.radius-pill;
+                        background: Theme.bg-section;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 4px;
+                            Text {
+                                text: root.total-files;
+                                font-family: Theme.font-mono;
+                                color: Theme.text-primary;
+                                font-size: Theme.font-xs;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: root.total-files == 1 ? "elemento" : "elementos";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-xs;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Derecha: buscador en cápsula + grupo de controles + botón principal
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                Rectangle {
+                    width: root.width < 900px ? 168px : 244px;
+                    height: 34px;
+                    border-radius: Theme.radius-pill;
+                    background: Theme.bg-input;
+                    border-width: 1px;
+                    border-color: search-input.has-focus ? Theme.accent : Theme.border-subtle;
+                    animate border-color { duration: 120ms; easing: ease-out; }
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 6px;
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            alignment: center;
+                            SvgIcon {
+                                width: 14px;
+                                height: 14px;
+                                commands: Icons.search;
+                                icon-color: search-input.has-focus ? Theme.accent-hover : Theme.text-muted;
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            background: transparent;
+
+                            if root.search-query == "": Text {
+                                x: 0px;
+                                width: parent.width;
+                                height: parent.height;
+                                text: "Buscar...";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-base;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            search-input := TextInput {
+                                width: 100%;
+                                height: 100%;
+                                text <=> root.search-query;
+                                color: Theme.text-primary;
+                                font-size: Theme.font-base;
+                                single-line: true;
+                                vertical-alignment: center;
+                                accessible-label: "Buscar archivos y carpetas (Ctrl+F)";
+                                edited => { root.search-changed(self.text); }
+                            }
+                        }
+
+                        if root.search-query != "": VerticalLayout {
+                            alignment: center;
+                            ViewerToolBtn {
+                                height: 22px;
+                                min-width: 22px;
+                                border-radius: Theme.radius-pill;
+                                icon-path: Icons.close;
+                                tooltip: "Limpiar búsqueda (Esc)";
+                                clicked => { root.clear-search(); }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 34px;
+                    border-radius: Theme.radius-md;
+                    background: Theme.bg-section;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    HorizontalLayout {
+                        padding-left: 3px;
+                        padding-right: 3px;
+                        spacing: 2px;
+                        alignment: center;
+
+                        VerticalLayout {
+                            alignment: center;
+                            ViewerToolBtn {
+                                height: 28px;
+                                min-width: 28px;
+                                icon-path: root.grid-layout == "justified" ? Icons.grid-justified : Icons.grid-uniform;
+                                active: root.grid-layout == "justified";
+                                tooltip: root.grid-layout == "justified"
+                                    ? "Cambiar a cuadrícula uniforme"
+                                    : "Cambiar a cuadrícula justificada";
+                                clicked => {
+                                    root.set-grid-layout(root.grid-layout == "justified" ? "uniform" : "justified");
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ViewerToolBtn {
+                                property <bool> sort-locked: (root.active-view == "timeline" || root.active-view == "recent") && root.search-query == "";
+                                height: 28px;
+                                icon-path: Icons.sort;
+                                label: root.width < 760px ? "" : root.sort-label;
+                                enabled: !self.sort-locked;
+                                tooltip: self.sort-locked
+                                    ? "Orden cronológico fijo en esta vista"
+                                    : ("Orden: " + root.sort-label + " (clic para cambiar)");
+                                clicked => { root.cycle-sort(); }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ViewerToolBtn {
+                                height: 28px;
+                                min-width: 28px;
+                                icon-path: Icons.sync;
+                                active: root.is-syncing;
+                                enabled: !root.is-syncing;
+                                tooltip: root.is-syncing ? "Sincronizando bibliotecas..." : "Sincronizar bibliotecas (F5)";
+                                clicked => { root.sync-now(); }
+                            }
+                        }
+                    }
+                }
+
+                ToolbarButton {
+                    icon-path: Icons.plus;
+                    label: root.width < 820px ? "" : "Carpeta";
+                    tooltip: "Añadir carpeta a la biblioteca";
+                    primary: true;
+                    clicked => { root.add-folder(); }
+                }
+            }
+        }
+    }
+}

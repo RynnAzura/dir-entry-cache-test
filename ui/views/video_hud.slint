@@ -1,0 +1,603 @@
+// HUD inferior flotante en píldora (3A) estilo Reproductor Multimedia de Windows 11.
+import { Theme, TooltipState } from "../theme.slint";
+import { Icons } from "../icons.slint";
+import { SvgIcon, ViewerToolBtn } from "../components/widgets.slint";
+
+component PrimaryPlayButton inherits Rectangle {
+    in property <bool> paused: false;
+    in property <string> tooltip: "";
+    callback clicked();
+
+    width: 40px;
+    height: 40px;
+    border-radius: Theme.radius-pill;
+    background: ta.pressed
+        ? Theme.accent-pressed
+        : (ta.has-hover ? Theme.accent-hover : Theme.accent);
+    animate background { duration: 110ms; easing: ease-out; }
+
+    accessible-role: button;
+    accessible-label: root.tooltip;
+    accessible-action-default => { root.clicked(); }
+
+    // Borde interior sutil
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: Theme.radius-pill;
+        background: transparent;
+        border-width: 1px;
+        border-color: #ffffff30;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        changed has-hover => {
+            if self.has-hover && root.tooltip != "" {
+                TooltipState.text = root.tooltip;
+                TooltipState.anchor-x = root.absolute-position.x + root.width / 2;
+                TooltipState.anchor-y = root.absolute-position.y - 8px;
+                TooltipState.show-above = true;
+            } else if root.tooltip != "" && TooltipState.text == root.tooltip {
+                TooltipState.text = "";
+            }
+        }
+        clicked => {
+            if root.tooltip != "" && TooltipState.text == root.tooltip {
+                TooltipState.text = "";
+            }
+            root.clicked();
+        }
+    }
+
+    SvgIcon {
+        x: root.paused ? 13px : 12px;
+        y: 12px;
+        width: 16px;
+        height: 16px;
+        commands: root.paused ? Icons.play : Icons.pause;
+        icon-color: Theme.text-on-accent;
+        icon-fill: Theme.text-on-accent;
+    }
+}
+
+export component VideoHudBar inherits Rectangle {
+    in property <string> media-title: "";
+    in property <bool> has-multiple-files: false;
+    in property <bool> mpv-paused: false;
+    in property <bool> mpv-muted: false;
+    in property <bool> mpv-loop: false;
+    in property <int> mpv-volume: 100;
+    in property <float> mpv-progress: 0.0;
+    in property <string> mpv-elapsed-text: "0:00";
+    in property <string> mpv-duration-text: "0:00";
+    in property <float> mpv-duration-secs: 0.0;
+    in property <string> mpv-speed-text: "1x";
+    in property <string> track-menu-kind: "";
+    in property <bool> filmstrip-open: true;
+    in property <bool> fullscreen: false;
+
+    callback activity();
+    callback navigate(int);
+    callback toggle-play();
+    callback toggle-mute();
+    callback toggle-loop();
+    callback seek-start(float);
+    callback seek-move(float);
+    callback seek-end(float);
+    callback seek-relative(float);
+    callback set-volume(int);
+    callback vol-drag-changed(bool);
+    callback cycle-speed();
+    callback open-track-menu(string);
+    callback toggle-filmstrip();
+    callback toggle-fullscreen();
+
+    property <bool> silent: root.mpv-muted || root.mpv-volume == 0;
+    property <string> volume-icon: root.silent
+        ? Icons.volume-mute
+        : (root.mpv-volume <= 50 ? Icons.volume-low : Icons.volume-on);
+    property <float> hover-ratio: 0.0;
+    property <bool> hovering-seek: false;
+
+    pure function format-secs(total-sec: int) -> string {
+        if total-sec <= 0 {
+            return "0:00";
+        }
+        if total-sec >= 3600 {
+            return floor(total-sec / 3600) + ":"
+                + (mod(floor(total-sec / 60), 60) < 10 ? "0" : "") + mod(floor(total-sec / 60), 60) + ":"
+                + (mod(total-sec, 60) < 10 ? "0" : "") + mod(total-sec, 60);
+        }
+        return floor(total-sec / 60) + ":"
+            + (mod(total-sec, 60) < 10 ? "0" : "") + mod(total-sec, 60);
+    }
+
+    height: 142px;
+    background: @linear-gradient(180deg, #00000000 0%, #00000066 48%, #000000b8 100%);
+
+    TouchArea {
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.move {
+                root.activity();
+            }
+        }
+        scroll-event(_) => { accept }
+    }
+
+    // Burbuja flotante de vista previa de tiempo (Geist Mono) sobre la píldora
+    if (root.hovering-seek || seek-ta.pressed) && root.mpv-duration-secs > 0.0: Rectangle {
+        property <length> raw-x: seek-bar.absolute-position.x - root.absolute-position.x
+            + seek-bar.width * clamp(root.hover-ratio, 0.0, 1.0) - self.width / 2;
+        x: clamp(self.raw-x, 18px, max(18px, root.width - self.width - 18px));
+        y: 5px;
+        width: preview-row.preferred-width;
+        height: 26px;
+        border-radius: Theme.radius-pill;
+        background: Theme.bg-overlay;
+        border-width: 1px;
+        border-color: Theme.border-default;
+
+        preview-row := HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            alignment: center;
+            Text {
+                text: root.format-secs(round(root.hover-ratio * root.mpv-duration-secs));
+                font-family: Theme.font-mono;
+                color: Theme.text-bright;
+                font-size: Theme.font-xs;
+                font-weight: 500;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // Píldora flotante centrada
+    hud-pill := Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 16px;
+        width: min(920px, max(320px, parent.width - 36px));
+        height: 92px;
+        border-radius: Theme.radius-xl;
+        background: Theme.bg-hud-pill;
+        border-width: 1px;
+        border-color: Theme.border-default;
+
+        TouchArea {
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.move {
+                    root.activity();
+                }
+            }
+            scroll-event(_) => { accept }
+        }
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            padding-left: 18px;
+            padding-right: 18px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 6px;
+
+            // Fila 1: tiempo transcurrido (Geist Mono) + scrubber delgado que se engrosa al hover + duración
+            HorizontalLayout {
+                height: 24px;
+                spacing: 12px;
+                alignment: stretch;
+
+                Text {
+                    text: root.mpv-elapsed-text;
+                    font-family: Theme.font-mono;
+                    color: Theme.text-primary;
+                    font-size: Theme.font-xs;
+                    font-weight: 500;
+                    min-width: 48px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+
+                seek-bar := Rectangle {
+                    horizontal-stretch: 1;
+                    height: 24px;
+                    background: transparent;
+
+                    accessible-role: slider;
+                    accessible-label: "Posición de reproducción";
+                    accessible-value: root.mpv-elapsed-text + " / " + root.mpv-duration-text;
+
+                    // Pista delgada (3 px -> 6 px al pasar el cursor o arrastrar)
+                    Rectangle {
+                        x: 0px;
+                        y: (parent.height - self.height) / 2;
+                        width: parent.width;
+                        height: (seek-ta.has-hover || seek-ta.pressed) ? 6px : 3px;
+                        border-radius: self.height / 2;
+                        background: Theme.bg-track;
+                        animate height { duration: 110ms; easing: ease-out; }
+
+                        if seek-ta.has-hover && !seek-ta.pressed: Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width * clamp(root.hover-ratio, 0.0, 1.0);
+                            height: 100%;
+                            border-radius: self.height / 2;
+                            background: #ffffff2e;
+                        }
+
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width * clamp(root.mpv-progress, 0.0, 1.0);
+                            height: 100%;
+                            border-radius: self.height / 2;
+                            background: @linear-gradient(90deg, Theme.accent 0%, Theme.accent-hover 100%);
+                        }
+                    }
+
+                    // Thumb circular discreto en reposo, protagonista al interactuar
+                    Rectangle {
+                        property <length> outer: seek-ta.pressed ? 16px : (seek-ta.has-hover ? 14px : 10px);
+                        width: self.outer;
+                        height: self.outer;
+                        border-radius: self.outer / 2;
+                        background: Theme.text-bright;
+                        border-width: (seek-ta.has-hover || seek-ta.pressed) ? 2px : 1.5px;
+                        border-color: Theme.accent;
+                        x: clamp(
+                            seek-bar.width * clamp(root.mpv-progress, 0.0, 1.0) - self.width / 2,
+                            0px,
+                            max(0px, seek-bar.width - self.width),
+                        );
+                        y: (parent.height - self.height) / 2;
+                        animate width { duration: 100ms; easing: ease-out; }
+                        animate height { duration: 100ms; easing: ease-out; }
+                    }
+
+                    seek-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        changed has-hover => {
+                            root.hovering-seek = self.has-hover;
+                        }
+                        pointer-event(ev) => {
+                            if ev.kind == PointerEventKind.move {
+                                root.activity();
+                                root.hover-ratio = clamp(self.mouse-x / max(1px, seek-bar.width), 0.0, 1.0);
+                            } else if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                                root.hover-ratio = clamp(self.mouse-x / max(1px, seek-bar.width), 0.0, 1.0);
+                                root.seek-start(root.hover-ratio);
+                            } else if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left {
+                                root.hover-ratio = clamp(self.mouse-x / max(1px, seek-bar.width), 0.0, 1.0);
+                                root.seek-end(root.hover-ratio);
+                            } else if ev.kind == PointerEventKind.cancel {
+                                root.seek-end(root.hover-ratio);
+                            }
+                        }
+                        moved => {
+                            root.activity();
+                            root.hover-ratio = clamp(self.mouse-x / max(1px, seek-bar.width), 0.0, 1.0);
+                            if self.pressed {
+                                root.seek-move(root.hover-ratio);
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.mpv-duration-text;
+                    font-family: Theme.font-mono;
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-xs;
+                    font-weight: 500;
+                    min-width: 48px;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
+                }
+            }
+
+            // Fila 2: Título (izq.) | Transporte centrado exacto | Volumen y utilidades (der.)
+            Rectangle {
+                height: 42px;
+                background: transparent;
+
+                // Izquierda: título del video
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: max(0px, center-wrap.x - 14px);
+                    height: 42px;
+                    background: transparent;
+                    clip: true;
+
+                    HorizontalLayout {
+                        width: 100%;
+                        height: 100%;
+                        alignment: start;
+
+                        Text {
+                            text: root.media-title;
+                            color: Theme.text-primary;
+                            font-size: Theme.font-base;
+                            font-weight: 600;
+                            letter-spacing: -0.15px;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Centro: transporte principal centrado sin solapar nunca la barra derecha
+                center-wrap := Rectangle {
+                    width: center-row.preferred-width;
+                    height: 42px;
+                    x: max(0px, min((parent.width - self.width) / 2, right-wrap.x - self.width - 8px));
+                    y: 0px;
+                    background: transparent;
+
+                    center-row := HorizontalLayout {
+                        width: self.preferred-width;
+                        height: 42px;
+                        spacing: 5px;
+                        alignment: center;
+
+                        if root.has-multiple-files && hud-pill.width >= 680px: VerticalLayout {
+                            alignment: center;
+                            ViewerToolBtn {
+                                icon-path: Icons.step-back;
+                                tooltip: "Archivo anterior (Shift+←)";
+                                tooltip-above: true;
+                                clicked => { root.navigate(-1); }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ViewerToolBtn {
+                                icon-path: Icons.seek-back;
+                                tooltip: "Retroceder 5 s (←)";
+                                tooltip-above: true;
+                                clicked => { root.seek-relative(-5.0); }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            PrimaryPlayButton {
+                                paused: root.mpv-paused;
+                                tooltip: root.mpv-paused ? "Reproducir (Espacio)" : "Pausar (Espacio)";
+                                clicked => { root.toggle-play(); }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ViewerToolBtn {
+                                icon-path: Icons.seek-forward;
+                                tooltip: "Adelantar 5 s (→)";
+                                tooltip-above: true;
+                                clicked => { root.seek-relative(5.0); }
+                            }
+                        }
+
+                        if root.has-multiple-files && hud-pill.width >= 680px: VerticalLayout {
+                            alignment: center;
+                            ViewerToolBtn {
+                                icon-path: Icons.step-forward;
+                                tooltip: "Archivo siguiente (Shift+→)";
+                                tooltip-above: true;
+                                clicked => { root.navigate(1); }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ViewerToolBtn {
+                                icon-path: Icons.loop-repeat;
+                                active: root.mpv-loop;
+                                tooltip: root.mpv-loop ? "Desactivar bucle (B)" : "Repetir en bucle (B)";
+                                tooltip-above: true;
+                                clicked => { root.toggle-loop(); }
+                            }
+                        }
+                    }
+                }
+
+                // Derecha: volumen compacto + velocidad (Geist Mono) + pistas, tira y pantalla completa
+                right-wrap := Rectangle {
+                    width: right-row.preferred-width;
+                    height: 42px;
+                    x: parent.width - self.width;
+                    y: 0px;
+                    background: transparent;
+
+                    right-row := HorizontalLayout {
+                        width: self.preferred-width;
+                        height: 42px;
+                        spacing: 3px;
+                        alignment: end;
+
+                        VerticalLayout {
+                            alignment: center;
+                            ViewerToolBtn {
+                                icon-path: root.volume-icon;
+                                active: root.silent;
+                                tooltip: root.silent
+                                    ? "Activar sonido (M)"
+                                    : ("Silenciar · " + root.mpv-volume + "% (M)");
+                                tooltip-above: true;
+                                clicked => { root.toggle-mute(); }
+                            }
+                        }
+
+                        if hud-pill.width >= 780px: vol-bar := Rectangle {
+                            property <float> level: root.mpv-muted ? 0.0 : clamp(root.mpv-volume / 100.0, 0.0, 1.0);
+                            width: 64px;
+                            height: 42px;
+                            background: transparent;
+
+                            accessible-role: slider;
+                            accessible-label: "Volumen";
+                            accessible-value: root.mpv-muted ? "Silenciado" : (root.mpv-volume + " %");
+
+                            Rectangle {
+                                x: 0px;
+                                y: (parent.height - self.height) / 2;
+                                width: parent.width;
+                                height: (vol-ta.has-hover || vol-ta.pressed) ? 4.5px : 3px;
+                                border-radius: self.height / 2;
+                                background: Theme.bg-track;
+                                animate height { duration: 100ms; easing: ease-out; }
+
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width * vol-bar.level;
+                                    height: 100%;
+                                    border-radius: self.height / 2;
+                                    background: root.silent ? Theme.text-muted : Theme.accent;
+                                }
+                            }
+
+                            Rectangle {
+                                width: (vol-ta.has-hover || vol-ta.pressed) ? 12px : 9px;
+                                height: (vol-ta.has-hover || vol-ta.pressed) ? 12px : 9px;
+                                border-radius: self.width / 2;
+                                background: Theme.text-bright;
+                                border-width: 1.5px;
+                                border-color: root.silent ? Theme.text-muted : Theme.accent;
+                                x: clamp(
+                                    vol-bar.width * vol-bar.level - self.width / 2,
+                                    0px,
+                                    max(0px, vol-bar.width - self.width),
+                                );
+                                y: (parent.height - self.height) / 2;
+                                animate width { duration: 90ms; easing: ease-out; }
+                                animate height { duration: 90ms; easing: ease-out; }
+                            }
+
+                            vol-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                changed has-hover => {
+                                    if self.has-hover {
+                                        TooltipState.text = root.silent ? "Silenciado" : ("Volumen: " + root.mpv-volume + "%");
+                                        TooltipState.anchor-x = vol-bar.absolute-position.x + vol-bar.width / 2;
+                                        TooltipState.anchor-y = vol-bar.absolute-position.y;
+                                        TooltipState.show-above = true;
+                                    } else {
+                                        TooltipState.text = "";
+                                    }
+                                }
+                                scroll-event(ev) => {
+                                    root.activity();
+                                    if ev.delta-y > 0px {
+                                        root.set-volume(root.mpv-volume + 5);
+                                    } else if ev.delta-y < 0px {
+                                        root.set-volume(root.mpv-volume - 5);
+                                    }
+                                    if self.has-hover {
+                                        TooltipState.text = root.silent ? "Silenciado" : ("Volumen: " + root.mpv-volume + "%");
+                                    }
+                                    accept
+                                }
+                                pointer-event(ev) => {
+                                    if ev.kind == PointerEventKind.move {
+                                        root.activity();
+                                    } else if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                                        root.vol-drag-changed(true);
+                                        root.set-volume(round(clamp(self.mouse-x / max(1px, vol-bar.width), 0.0, 1.0) * 100));
+                                        TooltipState.text = root.silent ? "Silenciado" : ("Volumen: " + root.mpv-volume + "%");
+                                    } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left)
+                                        || ev.kind == PointerEventKind.cancel
+                                    {
+                                        root.vol-drag-changed(false);
+                                        if !self.has-hover {
+                                            TooltipState.text = "";
+                                        }
+                                    }
+                                }
+                                moved => {
+                                    root.activity();
+                                    if self.pressed {
+                                        root.set-volume(round(clamp(self.mouse-x / max(1px, vol-bar.width), 0.0, 1.0) * 100));
+                                        TooltipState.text = "Volumen: " + root.mpv-volume + "%";
+                                    }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 1px;
+                                height: 16px;
+                                background: Theme.border-subtle;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ViewerToolBtn {
+                                label: root.mpv-speed-text;
+                                mono-label: true;
+                                active: root.mpv-speed-text != "1x";
+                                tooltip: "Velocidad de reproducción (C)";
+                                tooltip-above: true;
+                                clicked => { root.cycle-speed(); }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ViewerToolBtn {
+                                icon-path: Icons.audio-track;
+                                active: root.track-menu-kind == "audio";
+                                tooltip: "Pistas de audio (A para ciclar)";
+                                tooltip-above: true;
+                                clicked => { root.open-track-menu("audio"); }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ViewerToolBtn {
+                                icon-path: Icons.subtitles;
+                                active: root.track-menu-kind == "sub";
+                                tooltip: "Subtítulos (S para ciclar)";
+                                tooltip-above: true;
+                                clicked => { root.open-track-menu("sub"); }
+                            }
+                        }
+
+                        if root.has-multiple-files: VerticalLayout {
+                            alignment: center;
+                            ViewerToolBtn {
+                                icon-path: Icons.filmstrip;
+                                active: root.filmstrip-open;
+                                tooltip: "Tira de miniaturas (T)";
+                                tooltip-above: true;
+                                clicked => { root.toggle-filmstrip(); }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ViewerToolBtn {
+                                icon-path: root.fullscreen ? Icons.fullscreen-exit : Icons.fullscreen-enter;
+                                active: root.fullscreen;
+                                tooltip: root.fullscreen ? "Salir de pantalla completa (F11)" : "Pantalla completa (F11)";
+                                tooltip-above: true;
+                                clicked => { root.toggle-fullscreen(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,637 @@
+import { Theme, TooltipState } from "../theme.slint";
+
+export component SvgIcon inherits Path {
+    in property <color> icon-color: Theme.text-secondary;
+    in property <color> icon-fill: transparent;
+    width: 16px;
+    height: 16px;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: icon-color;
+    stroke-width: 1.8px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: icon-fill;
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-path;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked();
+    callback right-clicked(float, float);
+
+    height: 37px;
+    border-radius: Theme.radius-md;
+    border-width: fs.has-focus ? 1.5px : (root.active ? 1px : 0px);
+    border-color: fs.has-focus ? Theme.focus-ring : Theme.accent-border.with-alpha(0.35);
+    opacity: enabled ? 1.0 : 0.45;
+    background: active
+        ? (ta.pressed ? Theme.accent-soft-pressed : (ta.has-hover ? Theme.accent-soft-hover : Theme.accent-soft))
+        : (ta.pressed ? Theme.control-pressed : (ta.has-hover ? Theme.control-hover : transparent));
+    animate background { duration: 120ms; easing: ease-out; }
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-checked: root.active;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+
+        ta := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => { root.clicked(); }
+            pointer-event(ev) => {
+                if ev.button == PointerEventButton.right && ev.kind == PointerEventKind.down {
+                    root.right-clicked(
+                        (self.absolute-position.x + self.mouse-x) / 1px,
+                        (self.absolute-position.y + self.mouse-y) / 1px,
+                    );
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        spacing: 10px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+            SvgIcon {
+                width: 16px;
+                height: 16px;
+                commands: root.icon-path;
+                icon-color: root.active ? Theme.accent-hover : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: root.active ? Theme.text-bright : (ta.has-hover ? Theme.text-primary : Theme.text-subtle);
+            font-size: Theme.font-base;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+    }
+}
+
+export component ToolbarButton inherits Rectangle {
+    in property <string> label: "";
+    in property <string> icon-path: "";
+    in property <string> tooltip: "";
+    in property <bool> tooltip-above: false;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked();
+    callback right-clicked(float, float);
+
+    property <string> shown-tooltip: "";
+
+    public function focus-btn() {
+        fs.focus();
+    }
+
+    height: 34px;
+    border-radius: Theme.radius-md;
+    border-width: fs.has-focus ? 1.5px : 1px;
+    opacity: enabled ? 1.0 : 0.45;
+    border-color: fs.has-focus
+        ? Theme.focus-ring
+        : (primary
+            ? transparent
+            : (danger
+                ? Theme.danger-border
+                : (active
+                    ? Theme.accent-border
+                    : (ta.has-hover ? Theme.border-default : Theme.border-subtle))));
+    background: primary
+        ? (ta.pressed ? Theme.accent-pressed : (ta.has-hover ? Theme.accent-hover : Theme.accent))
+        : (danger
+            ? (ta.pressed ? Theme.danger-soft-pressed : (ta.has-hover ? Theme.danger-soft-hover : Theme.danger-soft))
+            : (active
+                ? (ta.pressed ? Theme.accent-soft-pressed : (ta.has-hover ? Theme.accent-soft-hover : Theme.accent-soft))
+                : (ta.pressed ? Theme.control-pressed : (ta.has-hover ? Theme.control-hover : Theme.control-bg))));
+    animate background { duration: 120ms; easing: ease-out; }
+    animate border-color { duration: 120ms; easing: ease-out; }
+
+    accessible-role: button;
+    accessible-label: root.label != "" ? root.label : root.tooltip;
+    accessible-enabled: root.enabled;
+    accessible-checked: root.active;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                if root.shown-tooltip != "" && TooltipState.text == root.shown-tooltip {
+                    TooltipState.text = "";
+                    root.shown-tooltip = "";
+                }
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+
+        ta := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
+            changed has-hover => {
+                if self.has-hover && root.tooltip != "" {
+                    root.shown-tooltip = root.tooltip;
+                    TooltipState.text = root.tooltip;
+                    TooltipState.anchor-x = root.absolute-position.x + root.width / 2;
+                    TooltipState.anchor-y = root.tooltip-above
+                        ? root.absolute-position.y - 6px
+                        : root.absolute-position.y + root.height + 6px;
+                    TooltipState.show-above = root.tooltip-above;
+                } else if root.shown-tooltip != "" && TooltipState.text == root.shown-tooltip {
+                    TooltipState.text = "";
+                    root.shown-tooltip = "";
+                }
+            }
+            clicked => {
+                if root.shown-tooltip != "" && TooltipState.text == root.shown-tooltip {
+                    TooltipState.text = "";
+                    root.shown-tooltip = "";
+                }
+                root.clicked();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: root.label == "" ? 9px : 13px;
+        padding-right: root.label == "" ? 9px : 13px;
+        spacing: 7px;
+        alignment: center;
+
+        if root.icon-path != "": VerticalLayout {
+            alignment: center;
+            SvgIcon {
+                width: 15px;
+                height: 15px;
+                commands: root.icon-path;
+                icon-color: root.primary ? Theme.text-on-accent : (root.danger ? Theme.danger-text : (root.active ? Theme.accent-hover : Theme.text-primary));
+            }
+        }
+
+        if root.label != "": Text {
+            text: root.label;
+            color: root.primary ? Theme.text-on-accent : (root.danger ? Theme.danger-text : (root.active ? Theme.accent-hover : Theme.text-primary));
+            font-size: Theme.font-base;
+            font-weight: root.primary ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component ChoiceChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked();
+    callback right-clicked(float, float);
+
+    property <string> shown-tooltip: "";
+
+    height: 32px;
+    border-radius: Theme.radius-sm;
+    border-width: fs.has-focus ? 1.5px : 1px;
+    opacity: enabled ? 1.0 : 0.45;
+    border-color: fs.has-focus
+        ? Theme.focus-ring
+        : (active ? Theme.accent-border : (ta.has-hover ? Theme.border-default : Theme.border-subtle));
+    background: active
+        ? (ta.pressed ? Theme.accent-soft-pressed : (ta.has-hover ? Theme.accent-soft-hover : Theme.accent-soft))
+        : (ta.pressed ? Theme.control-pressed : (ta.has-hover ? Theme.control-hover : Theme.bg-chip));
+    animate background { duration: 120ms; easing: ease-out; }
+    animate border-color { duration: 120ms; easing: ease-out; }
+
+    accessible-role: radio-button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-checked: root.active;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+
+        ta := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => { root.clicked(); }
+            pointer-event(ev) => {
+                if ev.button == PointerEventButton.right && ev.kind == PointerEventKind.down {
+                    root.right-clicked(
+                        (self.absolute-position.x + self.mouse-x) / 1px,
+                        (self.absolute-position.y + self.mouse-y) / 1px,
+                    );
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: root.active ? Theme.accent-hover : Theme.text-primary;
+            font-size: Theme.font-sm;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component ContextMenuItem inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-path;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    callback clicked();
+    callback right-clicked(float, float);
+
+    property <string> shown-tooltip: "";
+
+    public function focus-btn() {
+        fs.focus();
+    }
+
+    height: 36px;
+    border-radius: Theme.radius-sm;
+    border-width: fs.has-focus ? 1.5px : 0px;
+    border-color: Theme.focus-ring;
+    opacity: enabled ? 1.0 : 0.45;
+    background: ta.pressed
+        ? (danger ? Theme.danger-soft-pressed : Theme.control-pressed)
+        : (ta.has-hover ? (danger ? Theme.danger-soft-hover : Theme.control-hover) : transparent);
+    animate background { duration: 100ms; easing: ease-out; }
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+
+        ta := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => { root.clicked(); }
+            pointer-event(ev) => {
+                if ev.button == PointerEventButton.right && ev.kind == PointerEventKind.down {
+                    root.right-clicked(
+                        (self.absolute-position.x + self.mouse-x) / 1px,
+                        (self.absolute-position.y + self.mouse-y) / 1px,
+                    );
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 12px;
+        spacing: 10px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+            SvgIcon {
+                width: 15px;
+                height: 15px;
+                commands: root.icon-path;
+                icon-color: root.danger ? Theme.danger-text : Theme.text-secondary;
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: root.danger ? Theme.danger-text : Theme.text-primary;
+            font-size: Theme.font-base;
+            font-weight: 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            overflow: elide;
+        }
+    }
+}
+
+export component ViewerToolBtn inherits Rectangle {
+    in property <string> label: "";
+    in property <string> icon-path: "";
+    in property <string> tooltip: "";
+    in property <bool> tooltip-above: false;
+    in property <bool> active: false;
+    in property <bool> danger: false;
+    in property <color> active-color: Theme.accent;
+    in property <bool> fill-icon: false;
+    in property <bool> mono-label: false;
+    in property <bool> enabled: true;
+    callback clicked();
+    callback right-clicked(float, float);
+
+    property <string> shown-tooltip: "";
+
+    height: 30px;
+    min-width: 30px;
+    border-radius: Theme.radius-md;
+    border-width: fs.has-focus ? 1.5px : 0px;
+    border-color: Theme.focus-ring;
+    opacity: enabled ? 1.0 : 0.45;
+    background: danger
+        ? (ta.pressed ? Theme.danger-soft-pressed : (ta.has-hover ? Theme.danger-soft-hover : transparent))
+        : (active
+            ? (ta.pressed
+                ? root.active-color.with-alpha(0.32)
+                : (ta.has-hover ? root.active-color.with-alpha(0.24) : root.active-color.with-alpha(0.16)))
+            : (ta.pressed ? Theme.control-pressed : (ta.has-hover ? Theme.control-hover : transparent)));
+    animate background { duration: 100ms; easing: ease-out; }
+
+    accessible-role: button;
+    accessible-label: root.tooltip != "" ? root.tooltip : root.label;
+    accessible-enabled: root.enabled;
+    accessible-checked: root.active;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                if root.shown-tooltip != "" && TooltipState.text == root.shown-tooltip {
+                    TooltipState.text = "";
+                    root.shown-tooltip = "";
+                }
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+
+        ta := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
+            changed has-hover => {
+                if self.has-hover && root.tooltip != "" {
+                    root.shown-tooltip = root.tooltip;
+                    TooltipState.text = root.tooltip;
+                    TooltipState.anchor-x = root.absolute-position.x + root.width / 2;
+                    TooltipState.anchor-y = root.tooltip-above
+                        ? root.absolute-position.y - 6px
+                        : root.absolute-position.y + root.height + 6px;
+                    TooltipState.show-above = root.tooltip-above;
+                } else if root.shown-tooltip != "" && TooltipState.text == root.shown-tooltip {
+                    TooltipState.text = "";
+                    root.shown-tooltip = "";
+                }
+            }
+            clicked => {
+                if root.shown-tooltip != "" && TooltipState.text == root.shown-tooltip {
+                    TooltipState.text = "";
+                    root.shown-tooltip = "";
+                }
+                root.clicked();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: root.label == "" ? 7px : 10px;
+        padding-right: root.label == "" ? 7px : 10px;
+        spacing: 5px;
+        alignment: center;
+
+        if root.icon-path != "": VerticalLayout {
+            alignment: center;
+            SvgIcon {
+                width: 15px;
+                height: 15px;
+                commands: root.icon-path;
+                icon-color: root.danger
+                    ? (ta.has-hover ? Theme.danger : Theme.danger-text)
+                    : (root.active ? root.active-color : (ta.has-hover ? Theme.text-bright : Theme.text-subtle));
+                icon-fill: root.fill-icon ? root.active-color : transparent;
+            }
+        }
+
+        if root.label != "": Text {
+            text: root.label;
+            font-family: root.mono-label ? Theme.font-mono : Theme.font-sans;
+            color: root.danger
+                ? (ta.has-hover ? Theme.danger : Theme.danger-text)
+                : (root.active ? root.active-color : (ta.has-hover ? Theme.text-bright : Theme.text-primary));
+            font-size: Theme.font-sm;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component MetaRow inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> mono: false;
+    spacing: 4px;
+    padding-bottom: 11px;
+
+    Text {
+        text: root.label;
+        color: Theme.text-muted;
+        font-size: Theme.font-2xs;
+        font-weight: 600;
+        letter-spacing: 0.6px;
+    }
+
+    Text {
+        text: root.value;
+        font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+        color: Theme.text-primary;
+        font-size: root.mono ? Theme.font-sm : Theme.font-base;
+        font-weight: 500;
+        wrap: char-wrap;
+    }
+
+    Rectangle {
+        height: 1px;
+        background: Theme.border-subtle;
+    }
+}
+
+export component DarkScrollBar inherits Rectangle {
+    in property <length> content-height: 0px;
+    in property <length> visible-height: 0px;
+    in-out property <length> content-y: 0px;
+
+    out property <bool> scrollable: root.content-height > root.visible-height + 1px && root.visible-height > 0px;
+
+    property <length> max-scroll: max(0px, root.content-height - root.visible-height);
+    property <length> pad-v: 3px;
+    property <length> track-h: max(1px, root.height - self.pad-v * 2);
+    property <length> thumb-h: root.scrollable
+        ? clamp(
+            self.track-h * (root.visible-height / max(1px, root.content-height)),
+            min(32px, self.track-h),
+            self.track-h,
+        )
+        : 0px;
+    property <length> thumb-travel: max(0px, self.track-h - self.thumb-h);
+    property <float> scroll-ratio: root.max-scroll > 0px
+        ? clamp(-root.content-y / root.max-scroll, 0.0, 1.0)
+        : 0.0;
+    property <length> thumb-y: self.pad-v + self.thumb-travel * self.scroll-ratio;
+
+    property <bool> dragging: false;
+    property <length> drag-grab-offset: 0px;
+    property <bool> hot: ta.has-hover || root.dragging;
+
+    function apply-thumb-top(raw-top: length) {
+        if root.scrollable && root.thumb-travel > 0px {
+            root.content-y = -root.max-scroll * clamp(raw-top / root.thumb-travel, 0.0, 1.0);
+        } else {
+            root.content-y = 0px;
+        }
+    }
+
+    width: 12px;
+    background: transparent;
+    visible: root.scrollable;
+
+    Rectangle {
+        x: 1px;
+        y: 2px;
+        width: parent.width - 2px;
+        height: max(0px, parent.height - 4px);
+        border-radius: self.width / 2;
+        background: root.hot ? Theme.scrollbar-track-hover : transparent;
+        animate background { duration: 120ms; }
+    }
+
+    Rectangle {
+        width: root.hot ? 8px : 6px;
+        height: root.thumb-h;
+        x: parent.width - self.width - 2px;
+        y: root.thumb-y;
+        border-radius: self.width / 2;
+        background: root.dragging
+            ? Theme.scrollbar-thumb-drag
+            : (ta.has-hover ? Theme.scrollbar-thumb-hover : Theme.scrollbar-thumb);
+        animate width { duration: 100ms; easing: ease-out; }
+        animate background { duration: 100ms; }
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        enabled: root.scrollable;
+        mouse-cursor: root.dragging ? grabbing : pointer;
+
+        pointer-event(ev) => {
+            if !root.scrollable {
+                return;
+            }
+            if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                root.dragging = true;
+                if self.mouse-y >= root.thumb-y && self.mouse-y <= root.thumb-y + root.thumb-h {
+                    root.drag-grab-offset = self.mouse-y - root.thumb-y;
+                } else {
+                    root.drag-grab-offset = root.thumb-h / 2;
+                    root.apply-thumb-top(self.mouse-y - root.pad-v - root.drag-grab-offset);
+                }
+            } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left)
+                || ev.kind == PointerEventKind.cancel
+            {
+                root.dragging = false;
+            }
+        }
+
+        moved => {
+            if root.dragging && self.pressed && root.scrollable {
+                root.apply-thumb-top(self.mouse-y - root.pad-v - root.drag-grab-offset);
+            }
+        }
+
+        scroll-event(ev) => {
+            if root.scrollable && ev.delta-y != 0px {
+                root.content-y = clamp(root.content-y + ev.delta-y, -root.max-scroll, 0px);
+                return accept;
+            }
+            reject
+        }
+    }
+}

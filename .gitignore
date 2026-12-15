@@ -1,0 +1,15 @@
+# Artefactos de compilación de Rust
+/target/
+
+# Instaladores compilados (subir en GitHub Releases si se desea)
+/installer/
+
+# Binarios DLL externos pesados
+/lib/*.dll
+
+# Archivos de sistema y editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,1774 @@
+// Visor nativo: imágenes y video (libmpv -> OpenGL) 100 % borde a borde con HUD flotante en píldora (3A).
+import { Theme, TooltipState } from "../theme.slint";
+import { Icons } from "../icons.slint";
+import { FilmstripItem, TrackOption, ViewerMeta } from "../types.slint";
+import { DarkScrollBar, MetaRow, SvgIcon, ToolbarButton, ViewerToolBtn } from "../components/widgets.slint";
+import { VideoHudBar } from "video_hud.slint";
+
+component HudPill inherits Rectangle {
+    in property <string> text;
+    in property <bool> accent: false;
+    in property <bool> mono: false;
+    height: 24px;
+    border-radius: Theme.radius-pill;
+    background: root.accent ? Theme.accent-soft : Theme.bg-section;
+    border-width: 1px;
+    border-color: root.accent ? Theme.accent-border.with-alpha(0.45) : Theme.border-subtle;
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        Text {
+            text: root.text;
+            font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+            color: root.accent ? Theme.accent-hover : Theme.text-secondary;
+            font-size: root.accent ? Theme.font-2xs : Theme.font-xs;
+            font-weight: root.accent ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component ErrorCard inherits Rectangle {
+    in property <string> title;
+    in property <string> message;
+    height: self.preferred-height;
+    border-radius: Theme.radius-xl;
+    background: Theme.bg-error-card;
+    border-width: 1px;
+    border-color: Theme.danger-border;
+
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.title + ". " + root.message;
+
+    VerticalLayout {
+        padding: 20px;
+        alignment: center;
+        spacing: 8px;
+
+        Text {
+            text: root.title;
+            color: Theme.danger-text;
+            font-size: Theme.font-md;
+            font-weight: 600;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.message;
+            color: Theme.text-secondary;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+component ToastPill inherits Rectangle {
+    in property <string> text;
+    border-radius: Theme.radius-pill;
+    background: Theme.bg-hud-solid;
+    border-width: 1px;
+    border-color: Theme.border-default;
+    clip: true;
+
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        Text {
+            text: root.text;
+            color: Theme.text-primary;
+            font-size: Theme.font-sm;
+            font-weight: 500;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component RoundNavButton inherits Rectangle {
+    in property <string> icon-path;
+    in property <string> label;
+    callback activity();
+    callback clicked();
+
+    width: 42px;
+    height: 42px;
+    border-radius: Theme.radius-pill;
+    background: ta.has-hover ? Theme.bg-hud-solid : Theme.bg-hud-pill;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.border-strong : Theme.border-subtle;
+    animate background { duration: 110ms; easing: ease-out; }
+    animate border-color { duration: 110ms; easing: ease-out; }
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.move {
+                root.activity();
+            }
+        }
+        scroll-event(_) => { accept }
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        alignment: center;
+        VerticalLayout {
+            alignment: center;
+            SvgIcon {
+                width: 20px;
+                height: 20px;
+                commands: root.icon-path;
+                icon-color: Theme.text-bright;
+            }
+        }
+    }
+}
+
+export component ViewerOverlay inherits FocusScope {
+    // Bloquea los atajos del visor mientras un modal está abierto encima.
+    in property <bool> modal-open: false;
+    in property <bool> viewer-ctx-open: false;
+    in property <bool> viewer-open: false;
+    in property <bool> viewer-has-multiple: false;
+    in property <bool> viewer-fullscreen: false;
+    in property <bool> viewer-hud-visible: true;
+    in property <bool> viewer-filmstrip-open: true;
+    in property <bool> viewer-is-video: false;
+    in property <bool> viewer-is-animated-gif: false;
+    in property <bool> viewer-loading: false;
+    in property <bool> viewer-info-open: false;
+    in property <bool> viewer-is-favorite: false;
+    in property <bool> viewer-flip-x: false;
+    in property <bool> viewer-dragging: false;
+    in property <bool> viewer-can-pan: false;
+    in property <bool> viewer-is-one-to-one: false;
+    in property <bool> viewer-is-fit: true;
+    in property <string> viewer-title;
+    in property <string> viewer-counter;
+    in property <string> viewer-resolution;
+    in property <string> viewer-file-size;
+    in property <string> viewer-badge;
+    in property <string> viewer-zoom-text: "100%";
+    in property <string> viewer-error;
+    in property <string> viewer-toast;
+    in property <image> viewer-image;
+    in property <ViewerMeta> viewer-meta;
+    in property <[FilmstripItem]> viewer-filmstrip;
+
+    in property <bool> gif-paused: false;
+    in property <float> gif-progress: 0.0;
+    in property <string> gif-frame-text: "";
+    in property <string> gif-speed-text: "1x";
+    in property <bool> gif-loop: true;
+
+    in property <bool> mpv-paused: false;
+    in property <bool> mpv-muted: false;
+    in property <bool> mpv-loop: false;
+    in property <float> mpv-progress: 0.0;
+    in property <string> mpv-elapsed-text: "0:00";
+    in property <string> mpv-duration-text: "0:00";
+    in property <float> mpv-duration-secs: 0.0;
+    in property <int> mpv-volume: 100;
+    in property <string> mpv-speed-text: "1x";
+    in property <string> mpv-error;
+    in property <string> mpv-track-menu-kind: "";
+    in property <[TrackOption]> mpv-track-options: [];
+
+    callback viewer-close();
+    callback viewer-toggle-fullscreen();
+    callback viewer-toggle-filmstrip();
+    callback viewer-copy-image();
+    callback viewer-copy-path();
+    callback viewer-jump-to(int);
+    callback viewer-pointer-activity(float);
+    callback viewer-navigate(int);
+    callback viewer-stage-resized(float, float);
+    callback viewer-wheel(float, float, float);
+    callback viewer-pan-start(float, float);
+    callback viewer-pan-move(float, float);
+    callback viewer-pan-end();
+    callback viewer-zoom-step(float);
+    callback viewer-fit-zoom();
+    callback viewer-toggle-one-to-one(float, float);
+    callback viewer-rotate(int);
+    callback viewer-flip-x-toggle();
+    callback viewer-toggle-info();
+    callback viewer-toggle-favorite();
+    callback viewer-toggle-gif-pause();
+    callback gif-step(int);
+    callback gif-seek(float);
+    callback gif-cycle-speed();
+    callback gif-toggle-loop();
+    callback viewer-trash-current();
+    callback viewer-reveal-in-explorer();
+    callback viewer-context-menu(float, float);
+    callback viewer-ctx-close();
+
+    callback mpv-toggle-play();
+    callback mpv-stage-clicked();
+    callback mpv-seek-start(float);
+    callback mpv-seek-move(float);
+    callback mpv-seek-end(float);
+    callback mpv-seek-relative(float);
+    callback mpv-frame-step(int);
+    callback mpv-set-volume(int);
+    callback mpv-vol-drag-changed(bool);
+    callback mpv-toggle-mute();
+    callback mpv-toggle-loop();
+    callback mpv-cycle-speed();
+    callback mpv-cycle-audio();
+    callback mpv-cycle-subs();
+    callback mpv-open-track-menu(string);
+    callback mpv-select-track(int);
+    callback mpv-close-track-menu();
+
+    property <bool> show-filmstrip: root.viewer-filmstrip-open && root.viewer-filmstrip.length > 1;
+    property <float> bottom-activity-y: root.height / 1px - 20.0;
+    property <length> last-ptr-x: -9999px;
+    property <length> last-ptr-y: -9999px;
+
+    function report-stage-pointer-move(mx: length, my: length) {
+        if abs(mx - root.last-ptr-x) >= 3.5px || abs(my - root.last-ptr-y) >= 3.5px {
+            root.last-ptr-x = mx;
+            root.last-ptr-y = my;
+            root.viewer-pointer-activity(my / 1px);
+        }
+    }
+
+    visible: root.viewer-open;
+    enabled: root.viewer-open;
+
+    accessible-role: groupbox;
+    accessible-label: root.viewer-is-video ? "Reproductor de video" : "Visor de imágenes";
+
+    changed width => {
+        root.viewer-stage-resized(self.width / 1px, self.height / 1px);
+    }
+    changed height => {
+        root.viewer-stage-resized(self.width / 1px, self.height / 1px);
+    }
+
+    key-pressed(event) => {
+        if !root.viewer-open || root.modal-open {
+            return reject;
+        }
+        if event.text == Key.Escape {
+            if root.viewer-ctx-open {
+                root.viewer-ctx-close();
+                return accept;
+            }
+            if root.mpv-track-menu-kind != "" {
+                root.mpv-close-track-menu();
+                return accept;
+            }
+            if root.viewer-fullscreen {
+                root.viewer-toggle-fullscreen();
+            } else {
+                root.viewer-close();
+            }
+            return accept;
+        }
+        if root.viewer-ctx-open {
+            return accept;
+        }
+        if event.text == Key.F11 {
+            root.viewer-toggle-fullscreen();
+            return accept;
+        }
+        if !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+            if event.text == "f" || event.text == "F" {
+                root.viewer-toggle-fullscreen();
+                return accept;
+            }
+            if event.text == "i" || event.text == "I" {
+                root.viewer-toggle-info();
+                return accept;
+            }
+            if event.text == "t" || event.text == "T" {
+                root.viewer-toggle-filmstrip();
+                return accept;
+            }
+            if event.text == "l" || event.text == "L" {
+                root.viewer-toggle-favorite();
+                return accept;
+            }
+            if event.text == Key.Delete {
+                root.viewer-trash-current();
+                return accept;
+            }
+            if event.text == Key.PageUp {
+                root.viewer-navigate(-1);
+                return accept;
+            }
+            if event.text == Key.PageDown {
+                root.viewer-navigate(1);
+                return accept;
+            }
+        }
+
+        if root.viewer-is-video {
+            if event.modifiers.control && (event.text == "t" || event.text == "T" || event.text == "\u{0014}") {
+                root.mpv-toggle-loop();
+                return accept;
+            }
+            if event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
+                return reject;
+            }
+            if event.text == " " || event.text == "k" || event.text == "K" {
+                root.mpv-toggle-play();
+                return accept;
+            }
+            if event.text == Key.LeftArrow {
+                if event.modifiers.shift {
+                    root.viewer-navigate(-1);
+                } else {
+                    root.mpv-seek-relative(-5.0);
+                }
+                return accept;
+            }
+            if event.text == Key.RightArrow {
+                if event.modifiers.shift {
+                    root.viewer-navigate(1);
+                } else {
+                    root.mpv-seek-relative(5.0);
+                }
+                return accept;
+            }
+            if event.text == "," {
+                root.mpv-frame-step(-1);
+                return accept;
+            }
+            if event.text == "." {
+                root.mpv-frame-step(1);
+                return accept;
+            }
+            if event.text == Key.UpArrow {
+                root.mpv-set-volume(root.mpv-volume + 10);
+                return accept;
+            }
+            if event.text == Key.DownArrow {
+                root.mpv-set-volume(root.mpv-volume - 10);
+                return accept;
+            }
+            if event.text == "m" || event.text == "M" {
+                root.mpv-toggle-mute();
+                return accept;
+            }
+            if event.text == "b" || event.text == "B" {
+                root.mpv-toggle-loop();
+                return accept;
+            }
+            if event.text == "a" || event.text == "A" {
+                root.mpv-cycle-audio();
+                return accept;
+            }
+            if event.text == "s" || event.text == "S" {
+                root.mpv-cycle-subs();
+                return accept;
+            }
+            if event.text == "c" || event.text == "C" {
+                root.mpv-cycle-speed();
+                return accept;
+            }
+            return reject;
+        }
+
+        if event.modifiers.control && (event.text == "c" || event.text == "C" || event.text == "\u{0003}") {
+            root.viewer-copy-image();
+            return accept;
+        }
+        if event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
+            return reject;
+        }
+
+        if event.text == " " && root.viewer-is-animated-gif {
+            root.viewer-toggle-gif-pause();
+            return accept;
+        }
+        if event.text == "," && root.viewer-is-animated-gif {
+            root.gif-step(-1);
+            return accept;
+        }
+        if event.text == "." && root.viewer-is-animated-gif {
+            root.gif-step(1);
+            return accept;
+        }
+        if (event.text == "b" || event.text == "B") && root.viewer-is-animated-gif {
+            root.gif-toggle-loop();
+            return accept;
+        }
+        if (event.text == "c" || event.text == "C") && root.viewer-is-animated-gif {
+            root.gif-cycle-speed();
+            return accept;
+        }
+        if event.text == Key.LeftArrow {
+            root.viewer-navigate(-1);
+            return accept;
+        }
+        if event.text == Key.RightArrow {
+            root.viewer-navigate(1);
+            return accept;
+        }
+        if event.text == "0" {
+            root.viewer-fit-zoom();
+            return accept;
+        }
+        if event.text == "1" {
+            root.viewer-toggle-one-to-one(-1, -1);
+            return accept;
+        }
+        if event.text == "+" || event.text == "=" {
+            root.viewer-zoom-step(1.25);
+            return accept;
+        }
+        if event.text == "-" {
+            root.viewer-zoom-step(0.8);
+            return accept;
+        }
+        if event.text == "r" || event.text == "R" {
+            root.viewer-rotate(event.modifiers.shift ? -1 : 1);
+            return accept;
+        }
+        if event.text == "h" || event.text == "H" {
+            root.viewer-flip-x-toggle();
+            return accept;
+        }
+        reject
+    }
+
+    viewer-stage := Rectangle {
+        property <length> stage-w: root.viewer-info-open
+            ? max(1px, self.width - 310px)
+            : (root.viewer-is-video && root.mpv-track-menu-kind != "" ? max(1px, self.width - 280px) : self.width);
+        width: 100%;
+        height: 100%;
+        background: root.viewer-is-video ? #000000 : Theme.bg-viewer;
+
+        if !root.viewer-is-video: Image {
+            width: 100%;
+            height: 100%;
+            source: root.viewer-image;
+            image-fit: fill;
+            accessible-role: image;
+            accessible-label: root.viewer-title;
+        }
+
+        if root.viewer-is-video: Image {
+            x: 0px;
+            y: 0px;
+            width: viewer-stage.stage-w;
+            height: parent.height;
+            source: root.viewer-image;
+            image-fit: contain;
+            accessible-role: image;
+            accessible-label: root.viewer-title;
+        }
+
+        if !root.viewer-is-video: TouchArea {
+            x: 0px;
+            y: 0px;
+            width: viewer-stage.stage-w;
+            height: parent.height;
+            mouse-cursor: (root.viewer-fullscreen && !root.viewer-hud-visible && self.has-hover)
+                ? none
+                : (root.viewer-dragging ? grabbing : (root.viewer-can-pan ? grab : default));
+
+            scroll-event(ev) => {
+                root.viewer-pointer-activity(self.mouse-y / 1px);
+                root.viewer-wheel(ev.delta-y / 1px, self.mouse-x / 1px, self.mouse-y / 1px);
+                accept
+            }
+
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.move {
+                    root.report-stage-pointer-move(self.mouse-x, self.mouse-y);
+                } else if ev.button == PointerEventButton.back && ev.kind == PointerEventKind.down {
+                    root.viewer-pointer-activity(self.mouse-y / 1px);
+                    root.viewer-navigate(-1);
+                } else if ev.button == PointerEventButton.forward && ev.kind == PointerEventKind.down {
+                    root.viewer-pointer-activity(self.mouse-y / 1px);
+                    root.viewer-navigate(1);
+                } else if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                    root.viewer-pointer-activity(self.mouse-y / 1px);
+                    root.viewer-pan-start(self.mouse-x / 1px, self.mouse-y / 1px);
+                } else if ev.button == PointerEventButton.right && ev.kind == PointerEventKind.down {
+                    root.viewer-context-menu(
+                        (self.absolute-position.x + self.mouse-x) / 1px,
+                        (self.absolute-position.y + self.mouse-y) / 1px,
+                    );
+                } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left)
+                    || ev.kind == PointerEventKind.cancel
+                {
+                    root.viewer-pan-end();
+                }
+            }
+
+            moved => {
+                if self.pressed {
+                    root.viewer-pan-move(self.mouse-x / 1px, self.mouse-y / 1px);
+                }
+            }
+
+            double-clicked => {
+                root.viewer-toggle-one-to-one(self.mouse-x / 1px, self.mouse-y / 1px);
+            }
+        }
+
+        if root.viewer-is-video: TouchArea {
+            x: 0px;
+            y: 0px;
+            width: viewer-stage.stage-w;
+            height: parent.height;
+            mouse-cursor: (!root.viewer-hud-visible && !root.mpv-paused && self.has-hover) ? none : default;
+
+            scroll-event(ev) => {
+                root.viewer-pointer-activity(self.mouse-y / 1px);
+                if ev.delta-y > 0px {
+                    root.mpv-set-volume(root.mpv-volume + 5);
+                } else if ev.delta-y < 0px {
+                    root.mpv-set-volume(root.mpv-volume - 5);
+                }
+                accept
+            }
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.move {
+                    root.report-stage-pointer-move(self.mouse-x, self.mouse-y);
+                } else if ev.button == PointerEventButton.back && ev.kind == PointerEventKind.down {
+                    root.viewer-navigate(-1);
+                } else if ev.button == PointerEventButton.forward && ev.kind == PointerEventKind.down {
+                    root.viewer-navigate(1);
+                } else if ev.button == PointerEventButton.right && ev.kind == PointerEventKind.down {
+                    root.viewer-context-menu(
+                        (self.absolute-position.x + self.mouse-x) / 1px,
+                        (self.absolute-position.y + self.mouse-y) / 1px,
+                    );
+                }
+            }
+            // Sin `double-clicked` en Slint para evitar retardo artificial: Rust detecta doble clic en 0 ms.
+            clicked => { root.mpv-stage-clicked(); }
+        }
+
+        // Botón central Play/Pausa flotante cuando un GIF animado está pausado
+        if !root.viewer-is-video && root.viewer-is-animated-gif && root.gif-paused: Rectangle {
+            x: (viewer-stage.stage-w - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 58px;
+            height: 58px;
+            border-radius: Theme.radius-pill;
+            background: gif-center-ta.pressed
+                ? Theme.bg-overlay
+                : (gif-center-ta.has-hover ? Theme.bg-hud-solid : Theme.bg-hud-pill);
+            border-width: 1px;
+            border-color: gif-center-ta.has-hover ? Theme.border-strong : Theme.border-default;
+            animate background { duration: 110ms; easing: ease-out; }
+
+            accessible-role: button;
+            accessible-label: "Reanudar GIF (Espacio)";
+            accessible-action-default => { root.viewer-toggle-gif-pause(); }
+
+            gif-center-ta := TouchArea {
+                mouse-cursor: pointer;
+                pointer-event(ev) => {
+                    if ev.kind == PointerEventKind.move {
+                        root.viewer-pointer-activity(root.height / 2px);
+                    }
+                }
+                clicked => { root.viewer-toggle-gif-pause(); }
+            }
+
+            SvgIcon {
+                x: 19px;
+                y: 17px;
+                width: 22px;
+                height: 22px;
+                commands: Icons.play;
+                icon-color: Theme.text-bright;
+                icon-fill: Theme.text-bright;
+            }
+        }
+
+        if root.viewer-is-video && root.mpv-error != "": ErrorCard {
+            x: (viewer-stage.stage-w - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(440px, max(240px, viewer-stage.stage-w - 32px));
+            title: "Reproductor nativo libmpv no disponible";
+            message: root.mpv-error;
+        }
+
+        if root.viewer-error != "" && !root.viewer-is-video: ErrorCard {
+            x: (viewer-stage.stage-w - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(400px, max(240px, viewer-stage.stage-w - 32px));
+            title: "No se pudo abrir la imagen";
+            message: root.viewer-error;
+        }
+
+        if root.viewer-toast != "": ToastPill {
+            x: (viewer-stage.stage-w - self.width) / 2;
+            y: 66px;
+            width: min(self.preferred-width, max(160px, viewer-stage.stage-w - 40px));
+            height: 34px;
+            text: root.viewer-toast;
+        }
+
+        if !root.viewer-is-video && root.viewer-loading && !root.viewer-hud-visible: Rectangle {
+            x: 18px;
+            y: 16px;
+            width: self.preferred-width;
+            height: 30px;
+            border-radius: Theme.radius-pill;
+            background: Theme.bg-hud-pill;
+            border-width: 1px;
+            border-color: Theme.accent-border.with-alpha(0.5);
+
+            HorizontalLayout {
+                padding-left: 11px;
+                padding-right: 11px;
+                Text {
+                    text: "Cargando HD...";
+                    color: Theme.accent-hover;
+                    font-size: Theme.font-xs;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Barra superior flotante minimalista en cápsulas
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: viewer-stage.stage-w;
+            height: 68px;
+            opacity: root.viewer-hud-visible ? 1.0 : 0.0;
+            animate opacity { duration: 200ms; easing: ease-out; }
+            visible: self.opacity > 0.01;
+            background: @linear-gradient(180deg, #000000b3 0%, #0000004d 58%, #00000000 100%);
+
+            TouchArea {
+                pointer-event(ev) => {
+                    if ev.kind == PointerEventKind.move {
+                        root.viewer-pointer-activity(20.0);
+                    }
+                }
+                scroll-event(_) => { accept }
+            }
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 12px;
+                padding-bottom: 16px;
+                spacing: 12px;
+                alignment: space-between;
+
+                // Izquierda: cápsula de volver/título + metadatos rápidos en Geist Mono
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    height: 38px;
+                    spacing: 8px;
+                    alignment: start;
+
+                    if root.viewer-is-video: Rectangle {
+                        width: video-top-left.preferred-width;
+                        height: 38px;
+                        border-radius: Theme.radius-pill;
+                        background: Theme.bg-hud-pill;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        video-top-left := HorizontalLayout {
+                            padding-left: 5px;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            alignment: start;
+
+                            VerticalLayout {
+                                alignment: center;
+                                ViewerToolBtn {
+                                    border-radius: Theme.radius-pill;
+                                    icon-path: Icons.arrow-left;
+                                    tooltip: "Volver a la galería (Esc)";
+                                    clicked => { root.viewer-close(); }
+                                }
+                            }
+
+                            if root.viewer-counter != "": VerticalLayout {
+                                alignment: center;
+                                HudPill { text: root.viewer-counter; mono: true; }
+                            }
+
+                            if root.viewer-resolution != "" && viewer-stage.stage-w >= 680px: VerticalLayout {
+                                alignment: center;
+                                HudPill { text: root.viewer-resolution; mono: true; }
+                            }
+
+                            if root.viewer-file-size != "" && viewer-stage.stage-w >= 820px: VerticalLayout {
+                                alignment: center;
+                                HudPill { text: root.viewer-file-size; mono: true; }
+                            }
+
+                            if root.viewer-loading: VerticalLayout {
+                                alignment: center;
+                                Text {
+                                    text: "Cargando video...";
+                                    color: Theme.accent-hover;
+                                    font-size: Theme.font-xs;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    if !root.viewer-is-video: Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        height: 38px;
+                        border-radius: Theme.radius-pill;
+                        background: Theme.bg-hud-pill;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        clip: true;
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 10px;
+                            spacing: 8px;
+                            alignment: start;
+
+                            Text {
+                                text: root.viewer-title;
+                                color: Theme.text-primary;
+                                font-size: Theme.font-base;
+                                font-weight: 600;
+                                letter-spacing: -0.15px;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            if root.viewer-counter != "": VerticalLayout {
+                                alignment: center;
+                                HudPill { text: root.viewer-counter; mono: true; }
+                            }
+
+                            if root.viewer-resolution != "" && viewer-stage.stage-w >= 720px: VerticalLayout {
+                                alignment: center;
+                                HudPill { text: root.viewer-resolution; mono: true; }
+                            }
+
+                            if root.viewer-file-size != "" && viewer-stage.stage-w >= 860px: VerticalLayout {
+                                alignment: center;
+                                HudPill { text: root.viewer-file-size; mono: true; }
+                            }
+
+                            if root.viewer-badge != "" && viewer-stage.stage-w >= 760px: VerticalLayout {
+                                alignment: center;
+                                HudPill { text: root.viewer-badge; accent: true; mono: true; }
+                            }
+
+                            if root.viewer-loading: Text {
+                                text: "· Cargando HD";
+                                color: Theme.accent-hover;
+                                font-size: Theme.font-xs;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                // Derecha: cápsula de acciones contextuales
+                Rectangle {
+                    width: top-right-tools.preferred-width;
+                    height: 38px;
+                    border-radius: Theme.radius-pill;
+                    background: Theme.bg-hud-pill;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    top-right-tools := HorizontalLayout {
+                        width: self.preferred-width;
+                        height: 38px;
+                        padding-left: 5px;
+                        padding-right: 5px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        spacing: 2px;
+                        alignment: center;
+
+                        if !root.viewer-is-video: ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: Icons.rotate-left;
+                            tooltip: "Rotar a la izquierda (Shift+R)";
+                            clicked => { root.viewer-rotate(-1); }
+                        }
+
+                        if !root.viewer-is-video: ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: Icons.rotate-right;
+                            tooltip: "Rotar a la derecha (R)";
+                            clicked => { root.viewer-rotate(1); }
+                        }
+
+                        if !root.viewer-is-video && viewer-stage.stage-w >= 640px: ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: Icons.flip-x;
+                            active: root.viewer-flip-x;
+                            tooltip: "Voltear horizontalmente (H)";
+                            clicked => { root.viewer-flip-x-toggle(); }
+                        }
+
+                        if !root.viewer-is-video && viewer-stage.stage-w >= 720px: ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: Icons.copy;
+                            tooltip: "Copiar imagen (Ctrl+C)";
+                            clicked => { root.viewer-copy-image(); }
+                        }
+
+                        if !root.viewer-is-video: VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 1px;
+                                height: 16px;
+                                background: Theme.border-subtle;
+                            }
+                        }
+
+                        ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: Icons.heart;
+                            active: root.viewer-is-favorite;
+                            active-color: Theme.favorite;
+                            fill-icon: root.viewer-is-favorite;
+                            tooltip: root.viewer-is-favorite ? "Quitar de favoritos (L)" : "Añadir a favoritos (L)";
+                            clicked => { root.viewer-toggle-favorite(); }
+                        }
+
+                        ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: Icons.info;
+                            active: root.viewer-info-open;
+                            tooltip: "Información y metadatos (I)";
+                            clicked => { root.viewer-toggle-info(); }
+                        }
+
+                        ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: Icons.trash;
+                            danger: true;
+                            tooltip: "Mover a la papelera (Supr)";
+                            clicked => { root.viewer-trash-current(); }
+                        }
+
+                        if !root.viewer-is-video: ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: root.viewer-fullscreen ? Icons.fullscreen-exit : Icons.fullscreen-enter;
+                            active: root.viewer-fullscreen;
+                            tooltip: root.viewer-fullscreen ? "Salir de pantalla completa (F11)" : "Pantalla completa (F11)";
+                            clicked => { root.viewer-toggle-fullscreen(); }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 1px;
+                                height: 16px;
+                                background: Theme.border-subtle;
+                            }
+                        }
+
+                        ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: Icons.close;
+                            tooltip: "Cerrar visor (Esc)";
+                            clicked => { root.viewer-close(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.viewer-has-multiple: RoundNavButton {
+            x: 16px;
+            y: (parent.height - self.height) / 2;
+            opacity: root.viewer-hud-visible ? 1.0 : 0.0;
+            animate opacity { duration: 180ms; easing: ease-out; }
+            visible: self.opacity > 0.01;
+            icon-path: Icons.chevron-left;
+            label: root.viewer-is-video ? "Archivo anterior (Shift+←)" : "Imagen anterior (←)";
+            activity => { root.viewer-pointer-activity(20.0); }
+            clicked => { root.viewer-navigate(-1); }
+        }
+
+        if root.viewer-has-multiple: RoundNavButton {
+            x: viewer-stage.stage-w - 58px;
+            y: (parent.height - self.height) / 2;
+            opacity: root.viewer-hud-visible ? 1.0 : 0.0;
+            animate opacity { duration: 180ms; easing: ease-out; }
+            visible: self.opacity > 0.01;
+            icon-path: Icons.chevron-right;
+            label: root.viewer-is-video ? "Archivo siguiente (Shift+→)" : "Imagen siguiente (→)";
+            activity => { root.viewer-pointer-activity(20.0); }
+            clicked => { root.viewer-navigate(1); }
+        }
+
+        // Píldora inferior de zoom para imágenes estáticas
+        if !root.viewer-is-video && !root.viewer-is-animated-gif: Rectangle {
+            x: (viewer-stage.stage-w - self.width) / 2;
+            y: parent.height - self.height - (root.show-filmstrip ? 88px : 18px);
+            width: min(zoom-capsule-row.preferred-width, max(200px, viewer-stage.stage-w - 24px));
+            height: 42px;
+            border-radius: Theme.radius-pill;
+            background: Theme.bg-hud-pill;
+            border-width: 1px;
+            border-color: Theme.border-default;
+            clip: true;
+            opacity: root.viewer-hud-visible ? 1.0 : 0.0;
+            animate opacity { duration: 180ms; easing: ease-out; }
+            visible: self.opacity > 0.01;
+
+            TouchArea {
+                pointer-event(ev) => {
+                    if ev.kind == PointerEventKind.move {
+                        root.viewer-pointer-activity(root.bottom-activity-y);
+                    }
+                }
+                scroll-event(_) => { accept }
+            }
+
+            zoom-capsule-row := HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 3px;
+                alignment: center;
+
+                ViewerToolBtn {
+                    border-radius: Theme.radius-pill;
+                    icon-path: Icons.minus;
+                    tooltip: "Alejar (-)";
+                    tooltip-above: true;
+                    clicked => { root.viewer-zoom-step(0.8); }
+                }
+
+                ViewerToolBtn {
+                    border-radius: Theme.radius-pill;
+                    min-width: 54px;
+                    label: root.viewer-zoom-text;
+                    mono-label: true;
+                    tooltip: "Ajustar a pantalla (0)";
+                    tooltip-above: true;
+                    clicked => { root.viewer-fit-zoom(); }
+                }
+
+                ViewerToolBtn {
+                    border-radius: Theme.radius-pill;
+                    icon-path: Icons.plus;
+                    tooltip: "Acercar (+)";
+                    tooltip-above: true;
+                    clicked => { root.viewer-zoom-step(1.25); }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 1px;
+                        height: 16px;
+                        background: Theme.border-subtle;
+                    }
+                }
+
+                ViewerToolBtn {
+                    border-radius: Theme.radius-pill;
+                    label: "1:1";
+                    mono-label: true;
+                    active: root.viewer-is-one-to-one;
+                    tooltip: "Tamaño real 1:1 (1)";
+                    tooltip-above: true;
+                    clicked => { root.viewer-toggle-one-to-one(-1, -1); }
+                }
+
+                ViewerToolBtn {
+                    border-radius: Theme.radius-pill;
+                    icon-path: Icons.fit-screen;
+                    active: root.viewer-is-fit;
+                    tooltip: "Ajustar a pantalla (0)";
+                    tooltip-above: true;
+                    clicked => { root.viewer-fit-zoom(); }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 1px;
+                        height: 16px;
+                        background: Theme.border-subtle;
+                    }
+                }
+
+                ViewerToolBtn {
+                    border-radius: Theme.radius-pill;
+                    icon-path: Icons.filmstrip;
+                    active: root.viewer-filmstrip-open;
+                    tooltip: "Tira de miniaturas (T)";
+                    tooltip-above: true;
+                    clicked => { root.viewer-toggle-filmstrip(); }
+                }
+            }
+        }
+
+        // Píldora inferior interactiva para GIFs animados
+        if !root.viewer-is-video && root.viewer-is-animated-gif: Rectangle {
+            x: (viewer-stage.stage-w - self.width) / 2;
+            y: parent.height - self.height - (root.show-filmstrip ? 88px : 18px);
+            width: min(560px, max(280px, viewer-stage.stage-w - 32px));
+            height: 78px;
+            border-radius: Theme.radius-xl;
+            background: Theme.bg-hud-pill;
+            border-width: 1px;
+            border-color: Theme.border-default;
+            clip: true;
+            opacity: root.viewer-hud-visible ? 1.0 : 0.0;
+            animate opacity { duration: 180ms; easing: ease-out; }
+            visible: self.opacity > 0.01;
+
+            TouchArea {
+                pointer-event(ev) => {
+                    if ev.kind == PointerEventKind.move {
+                        root.viewer-pointer-activity(root.bottom-activity-y);
+                    }
+                }
+                scroll-event(_) => { accept }
+            }
+
+            VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 9px;
+                padding-bottom: 8px;
+                spacing: 6px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: stretch;
+
+                    gif-seek-bar := Rectangle {
+                        horizontal-stretch: 1;
+                        height: 18px;
+                        background: transparent;
+
+                        accessible-role: slider;
+                        accessible-label: "Fotograma del GIF";
+                        accessible-value: root.gif-frame-text;
+
+                        Rectangle {
+                            x: 0px;
+                            y: (parent.height - self.height) / 2;
+                            width: parent.width;
+                            height: (gif-seek-ta.has-hover || gif-seek-ta.pressed) ? 6px : 3px;
+                            border-radius: self.height / 2;
+                            background: Theme.bg-track;
+                            animate height { duration: 100ms; easing: ease-out; }
+
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width * clamp(root.gif-progress, 0.0, 1.0);
+                                height: 100%;
+                                border-radius: self.height / 2;
+                                background: Theme.accent;
+                            }
+                        }
+
+                        Rectangle {
+                            width: (gif-seek-ta.has-hover || gif-seek-ta.pressed) ? 12px : 0px;
+                            height: (gif-seek-ta.has-hover || gif-seek-ta.pressed) ? 12px : 0px;
+                            border-radius: 6px;
+                            background: Theme.text-bright;
+                            border-width: 2px;
+                            border-color: Theme.accent;
+                            x: clamp(
+                                gif-seek-bar.width * clamp(root.gif-progress, 0.0, 1.0) - self.width / 2,
+                                0px,
+                                max(0px, gif-seek-bar.width - self.width),
+                            );
+                            y: (parent.height - self.height) / 2;
+                            animate width { duration: 90ms; easing: ease-out; }
+                            animate height { duration: 90ms; easing: ease-out; }
+                        }
+
+                        gif-seek-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            pointer-event(ev) => {
+                                if ev.kind == PointerEventKind.move {
+                                    root.viewer-pointer-activity(root.bottom-activity-y);
+                                } else if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                                    root.gif-seek(clamp(self.mouse-x / max(1px, gif-seek-bar.width), 0.0, 1.0));
+                                }
+                            }
+                            moved => {
+                                root.viewer-pointer-activity(root.bottom-activity-y);
+                                if self.pressed {
+                                    root.gif-seek(clamp(self.mouse-x / max(1px, gif-seek-bar.width), 0.0, 1.0));
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.gif-frame-text;
+                        font-family: Theme.font-mono;
+                        color: Theme.text-secondary;
+                        font-size: Theme.font-xs;
+                        font-weight: 500;
+                        min-width: 56px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 3px;
+                        alignment: start;
+
+                        ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: root.gif-paused ? Icons.play : Icons.pause;
+                            fill-icon: true;
+                            active: true;
+                            active-color: Theme.text-bright;
+                            tooltip: root.gif-paused ? "Reproducir GIF (Espacio)" : "Pausar GIF (Espacio)";
+                            tooltip-above: true;
+                            clicked => { root.viewer-toggle-gif-pause(); }
+                        }
+
+                        ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: Icons.step-back;
+                            tooltip: "Fotograma anterior (,)";
+                            tooltip-above: true;
+                            clicked => { root.gif-step(-1); }
+                        }
+
+                        ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: Icons.step-forward;
+                            tooltip: "Fotograma siguiente (.)";
+                            tooltip-above: true;
+                            clicked => { root.gif-step(1); }
+                        }
+
+                        ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: Icons.loop-repeat;
+                            active: root.gif-loop;
+                            tooltip: root.gif-loop ? "Desactivar bucle" : "Activar bucle";
+                            tooltip-above: true;
+                            clicked => { root.gif-toggle-loop(); }
+                        }
+
+                        ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            label: root.gif-speed-text;
+                            mono-label: true;
+                            active: root.gif-speed-text != "1x";
+                            tooltip: "Velocidad del GIF";
+                            tooltip-above: true;
+                            clicked => { root.gif-cycle-speed(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 3px;
+                        alignment: end;
+
+                        ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: Icons.minus;
+                            tooltip: "Alejar (-)";
+                            tooltip-above: true;
+                            clicked => { root.viewer-zoom-step(0.8); }
+                        }
+
+                        ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            min-width: 52px;
+                            label: root.viewer-zoom-text;
+                            mono-label: true;
+                            tooltip: "Ajustar a pantalla (0)";
+                            tooltip-above: true;
+                            clicked => { root.viewer-fit-zoom(); }
+                        }
+
+                        ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: Icons.plus;
+                            tooltip: "Acercar (+)";
+                            tooltip-above: true;
+                            clicked => { root.viewer-zoom-step(1.25); }
+                        }
+
+                        if viewer-stage.stage-w >= 540px: ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            label: "1:1";
+                            mono-label: true;
+                            active: root.viewer-is-one-to-one;
+                            tooltip: "Tamaño real 1:1 (1)";
+                            tooltip-above: true;
+                            clicked => { root.viewer-toggle-one-to-one(-1, -1); }
+                        }
+
+                        ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: Icons.fit-screen;
+                            active: root.viewer-is-fit;
+                            tooltip: "Ajustar a pantalla (0)";
+                            tooltip-above: true;
+                            clicked => { root.viewer-fit-zoom(); }
+                        }
+
+                        ViewerToolBtn {
+                            border-radius: Theme.radius-pill;
+                            icon-path: Icons.filmstrip;
+                            active: root.viewer-filmstrip-open;
+                            tooltip: "Tira de miniaturas (T)";
+                            tooltip-above: true;
+                            clicked => { root.viewer-toggle-filmstrip(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tira de miniaturas (filmstrip) flotante sobre la píldora inferior
+        if root.show-filmstrip: Rectangle {
+            x: (viewer-stage.stage-w - self.width) / 2;
+            y: parent.height - self.height - (root.viewer-is-video ? 118px : 16px);
+            width: min(filmstrip-row.preferred-width, max(120px, viewer-stage.stage-w - 36px));
+            height: 64px;
+            clip: true;
+            border-radius: Theme.radius-lg;
+            background: Theme.bg-hud-pill;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            opacity: root.viewer-hud-visible ? 1.0 : 0.0;
+            animate opacity { duration: 180ms; easing: ease-out; }
+            visible: self.opacity > 0.01;
+
+            accessible-role: list;
+            accessible-label: "Tira de miniaturas";
+
+            TouchArea {
+                pointer-event(ev) => {
+                    if ev.kind == PointerEventKind.move {
+                        root.viewer-pointer-activity(root.bottom-activity-y);
+                    }
+                }
+                scroll-event(ev) => {
+                    root.viewer-pointer-activity(root.bottom-activity-y);
+                    if ev.delta-y < 0px {
+                        root.viewer-navigate(1);
+                    } else if ev.delta-y > 0px {
+                        root.viewer-navigate(-1);
+                    }
+                    accept
+                }
+            }
+
+            filmstrip-row := HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 6px;
+                alignment: center;
+
+                for item in root.viewer-filmstrip: VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+
+                    fs-card := Rectangle {
+                        width: item.active ? 58px : 48px;
+                        height: item.active ? 48px : 42px;
+                        border-radius: 8px;
+                        background: Theme.bg-filmstrip-thumb;
+                        opacity: (item.active || fs-ta.has-hover) ? 1.0 : 0.68;
+                        animate width { duration: 120ms; easing: ease-out; }
+                        animate height { duration: 120ms; easing: ease-out; }
+                        animate opacity { duration: 110ms; easing: ease-out; }
+
+                        accessible-role: list-item;
+                        accessible-label: item.title != ""
+                            ? item.title
+                            : ((item.is-video ? "Video " : "Imagen ") + (item.media-index + 1));
+                        accessible-checked: item.active;
+                        accessible-action-default => { root.viewer-jump-to(item.media-index); }
+
+                        if item.has-thumb: Rectangle {
+                            width: 100%;
+                            height: 100%;
+                            border-radius: 8px;
+                            clip: true;
+
+                            Image {
+                                width: 100%;
+                                height: 100%;
+                                source: item.thumb;
+                                image-fit: cover;
+                            }
+                        }
+
+                        if item.is-video: Rectangle {
+                            x: parent.width - 16px;
+                            y: parent.height - 16px;
+                            width: 13px;
+                            height: 13px;
+                            border-radius: Theme.radius-pill;
+                            background: Theme.bg-badge-dark;
+                            border-width: 1px;
+                            border-color: #ffffff24;
+
+                            HorizontalLayout {
+                                alignment: center;
+                                VerticalLayout {
+                                    alignment: center;
+                                    SvgIcon {
+                                        width: 7px;
+                                        height: 7px;
+                                        commands: Icons.play-small;
+                                        icon-color: Theme.text-bright;
+                                        icon-fill: Theme.text-bright;
+                                    }
+                                }
+                            }
+                        }
+
+                        if item.is-gif && !item.is-video: Rectangle {
+                            x: parent.width - 23px;
+                            y: parent.height - 14px;
+                            width: 20px;
+                            height: 11px;
+                            border-radius: 3px;
+                            background: Theme.bg-badge-dark;
+
+                            Text {
+                                text: "GIF";
+                                font-family: Theme.font-mono;
+                                color: Theme.accent-hover;
+                                font-size: 7.5px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 100%;
+                            height: 100%;
+                            border-radius: 8px;
+                            background: transparent;
+                            border-width: item.active ? 2px : 1px;
+                            border-color: item.active
+                                ? Theme.accent
+                                : (fs-ta.has-hover ? Theme.border-light-strong : Theme.border-subtle);
+                        }
+
+                        fs-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            changed has-hover => {
+                                if self.has-hover && item.title != "" {
+                                    TooltipState.text = item.title;
+                                    TooltipState.anchor-x = fs-card.absolute-position.x + fs-card.width / 2;
+                                    TooltipState.anchor-y = fs-card.absolute-position.y - 6px;
+                                    TooltipState.show-above = true;
+                                } else if item.title != "" && TooltipState.text == item.title {
+                                    TooltipState.text = "";
+                                }
+                            }
+                            pointer-event(ev) => {
+                                if ev.kind == PointerEventKind.move {
+                                    root.viewer-pointer-activity(root.bottom-activity-y);
+                                }
+                            }
+                            scroll-event(ev) => {
+                                root.viewer-pointer-activity(root.bottom-activity-y);
+                                if ev.delta-y < 0px {
+                                    root.viewer-navigate(1);
+                                } else if ev.delta-y > 0px {
+                                    root.viewer-navigate(-1);
+                                }
+                                accept
+                            }
+                            clicked => {
+                                if item.title != "" && TooltipState.text == item.title {
+                                    TooltipState.text = "";
+                                }
+                                root.viewer-jump-to(item.media-index);
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: item.active ? 20px : 0px;
+                            height: 2px;
+                            border-radius: 1px;
+                            background: Theme.accent;
+                            animate width { duration: 120ms; easing: ease-out; }
+                        }
+                    }
+                }
+            }
+        }
+
+        // HUD inferior flotante en píldora (3A) de video
+        if root.viewer-is-video: VideoHudBar {
+            x: 0px;
+            y: parent.height - self.height;
+            width: viewer-stage.stage-w;
+            opacity: root.viewer-hud-visible ? 1.0 : 0.0;
+            animate opacity { duration: 200ms; easing: ease-out; }
+            visible: self.opacity > 0.01;
+            media-title: root.viewer-title;
+            has-multiple-files: root.viewer-has-multiple;
+            mpv-paused: root.mpv-paused;
+            mpv-muted: root.mpv-muted;
+            mpv-loop: root.mpv-loop;
+            mpv-volume: root.mpv-volume;
+            mpv-progress: root.mpv-progress;
+            mpv-elapsed-text: root.mpv-elapsed-text;
+            mpv-duration-text: root.mpv-duration-text;
+            mpv-duration-secs: root.mpv-duration-secs;
+            mpv-speed-text: root.mpv-speed-text;
+            track-menu-kind: root.mpv-track-menu-kind;
+            filmstrip-open: root.viewer-filmstrip-open;
+            fullscreen: root.viewer-fullscreen;
+            activity => { root.viewer-pointer-activity(root.bottom-activity-y); }
+            navigate(d) => { root.viewer-navigate(d); }
+            toggle-play => { root.mpv-toggle-play(); }
+            toggle-mute => { root.mpv-toggle-mute(); }
+            toggle-loop => { root.mpv-toggle-loop(); }
+            seek-start(r) => { root.mpv-seek-start(r); }
+            seek-move(r) => { root.mpv-seek-move(r); }
+            seek-end(r) => { root.mpv-seek-end(r); }
+            seek-relative(d) => { root.mpv-seek-relative(d); }
+            set-volume(v) => { root.mpv-set-volume(v); }
+            vol-drag-changed(d) => { root.mpv-vol-drag-changed(d); }
+            cycle-speed => { root.mpv-cycle-speed(); }
+            open-track-menu(k) => { root.mpv-open-track-menu(k); }
+            toggle-filmstrip => { root.viewer-toggle-filmstrip(); }
+            toggle-fullscreen => { root.viewer-toggle-fullscreen(); }
+        }
+
+        // Panel lateral de selección de pistas de audio / subtítulos
+        Rectangle {
+            property <bool> is-open: root.viewer-is-video && root.mpv-track-menu-kind != "" && !root.viewer-info-open;
+            x: self.is-open ? (parent.width - 280px) : parent.width;
+            y: 0px;
+            width: 280px;
+            height: parent.height;
+            background: Theme.bg-panel;
+            visible: self.is-open;
+
+            accessible-role: groupbox;
+            accessible-label: root.mpv-track-menu-kind == "audio" ? "Pistas de audio" : "Subtítulos";
+
+            TouchArea {
+                scroll-event(_) => { accept }
+            }
+
+            Rectangle {
+                x: 0px;
+                width: 1px;
+                height: parent.height;
+                background: Theme.border-subtle;
+            }
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+
+                    Text {
+                        text: root.mpv-track-menu-kind == "audio" ? "Pistas de audio" : "Subtítulos";
+                        color: Theme.text-bright;
+                        font-size: Theme.font-lg;
+                        font-weight: 600;
+                        letter-spacing: -0.2px;
+                        vertical-alignment: center;
+                    }
+
+                    ViewerToolBtn {
+                        border-radius: Theme.radius-pill;
+                        icon-path: Icons.close;
+                        tooltip: "Cerrar panel (Esc)";
+                        clicked => { root.mpv-close-track-menu(); }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: transparent;
+                    clip: true;
+
+                    track-fl := Flickable {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        interactive: false;
+                        content-width: parent.width;
+                        content-height: track-content.preferred-height;
+
+                        track-content := VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: track-fl.width;
+                            padding-right: 16px;
+                            spacing: 4px;
+                            alignment: start;
+
+                            if root.mpv-track-options.length == 0: Text {
+                                text: "No hay pistas disponibles";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-sm;
+                            }
+
+                            for opt in root.mpv-track-options: Rectangle {
+                                height: 38px;
+                                border-radius: Theme.radius-md;
+                                background: opt.active
+                                    ? Theme.accent-soft
+                                    : (opt-ta.pressed ? Theme.control-pressed : (opt-ta.has-hover ? Theme.control-hover : transparent));
+                                border-width: opt.active ? 1px : 0px;
+                                border-color: Theme.accent-border.with-alpha(0.45);
+                                animate background { duration: 100ms; easing: ease-out; }
+
+                                accessible-role: radio-button;
+                                accessible-label: opt.label;
+                                accessible-checked: opt.active;
+                                accessible-action-default => { root.mpv-select-track(opt.id); }
+
+                                opt-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.mpv-select-track(opt.id); }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 8px;
+                                    alignment: space-between;
+
+                                    Text {
+                                        text: opt.label;
+                                        color: opt.active ? Theme.text-bright : Theme.text-primary;
+                                        font-size: Theme.font-base;
+                                        font-weight: opt.active ? 600 : 400;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    if opt.active: VerticalLayout {
+                                        alignment: center;
+                                        SvgIcon {
+                                            width: 14px;
+                                            height: 14px;
+                                            commands: Icons.check;
+                                            icon-color: Theme.accent-hover;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    track-sb := DarkScrollBar {
+                        x: parent.width - self.width;
+                        y: 0px;
+                        height: parent.height;
+                        content-height: track-fl.content-height;
+                        visible-height: track-fl.height;
+                        content-y <=> track-fl.content-y;
+                    }
+                }
+            }
+        }
+
+        // Panel lateral de metadatos EXIF / códec con valores técnicos en Geist Mono
+        Rectangle {
+            x: root.viewer-info-open ? (parent.width - 310px) : parent.width;
+            y: 0px;
+            width: 310px;
+            height: parent.height;
+            background: Theme.bg-panel;
+            visible: root.viewer-info-open;
+
+            accessible-role: groupbox;
+            accessible-label: "Información del archivo";
+
+            TouchArea {
+                scroll-event(_) => { accept }
+            }
+
+            Rectangle {
+                x: 0px;
+                width: 1px;
+                height: parent.height;
+                background: Theme.border-subtle;
+            }
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+
+                    Text {
+                        text: "Información";
+                        color: Theme.text-bright;
+                        font-size: Theme.font-lg;
+                        font-weight: 600;
+                        letter-spacing: -0.2px;
+                        vertical-alignment: center;
+                    }
+
+                    ViewerToolBtn {
+                        border-radius: Theme.radius-pill;
+                        icon-path: Icons.close;
+                        tooltip: "Cerrar información (I)";
+                        clicked => { root.viewer-toggle-info(); }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: transparent;
+                    clip: true;
+
+                    exif-fl := Flickable {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        interactive: false;
+                        content-width: parent.width;
+                        content-height: exif-content.preferred-height;
+
+                        exif-content := VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: exif-fl.width;
+                            padding-right: 16px;
+                            spacing: 8px;
+                            alignment: start;
+
+                            MetaRow { label: "ARCHIVO"; value: root.viewer-meta.name; }
+                            MetaRow {
+                                label: "FORMATO";
+                                value: root.viewer-meta.format-label != ""
+                                    ? root.viewer-meta.format-label
+                                    : root.viewer-meta.mime-type;
+                            }
+                            MetaRow { label: "TAMAÑO"; value: root.viewer-meta.size-text; mono: true; }
+                            if root.viewer-meta.resolution != "": MetaRow {
+                                label: "DIMENSIONES";
+                                value: root.viewer-meta.resolution;
+                                mono: true;
+                            }
+                            if root.viewer-meta.duration != "": MetaRow {
+                                label: "DURACIÓN";
+                                value: root.viewer-meta.duration;
+                                mono: true;
+                            }
+                            if root.viewer-meta.codec != "": MetaRow {
+                                label: "CÓDEC DE VIDEO";
+                                value: root.viewer-meta.codec;
+                                mono: true;
+                            }
+                            if root.viewer-meta.audio-codec != "": MetaRow {
+                                label: "AUDIO";
+                                value: root.viewer-meta.audio-codec;
+                                mono: true;
+                            }
+                            if root.viewer-meta.fps-text != "": MetaRow {
+                                label: "FOTOGRAMAS";
+                                value: root.viewer-meta.fps-text;
+                                mono: true;
+                            }
+                            if root.viewer-meta.date-value != "": MetaRow {
+                                label: root.viewer-meta.date-label != "" ? root.viewer-meta.date-label : "FECHA";
+                                value: root.viewer-meta.date-value;
+                                mono: true;
+                            }
+                            if root.viewer-meta.camera != "": MetaRow {
+                                label: "CÁMARA";
+                                value: root.viewer-meta.camera;
+                            }
+                            if root.viewer-meta.lens != "": MetaRow {
+                                label: "LENTE";
+                                value: root.viewer-meta.lens;
+                            }
+                            if root.viewer-meta.exposure != "": MetaRow {
+                                label: "EXPOSICIÓN";
+                                value: root.viewer-meta.exposure;
+                                mono: true;
+                            }
+                            if root.viewer-meta.path != "": MetaRow {
+                                label: "UBICACIÓN";
+                                value: root.viewer-meta.path;
+                            }
+                        }
+                    }
+
+                    exif-sb := DarkScrollBar {
+                        x: parent.width - self.width;
+                        y: 0px;
+                        height: parent.height;
+                        content-height: exif-fl.content-height;
+                        visible-height: exif-fl.height;
+                        content-y <=> exif-fl.content-y;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+
+                    ToolbarButton {
+                        icon-path: Icons.copy;
+                        label: "Copiar ruta";
+                        clicked => { root.viewer-copy-path(); }
+                    }
+
+                    ToolbarButton {
+                        icon-path: Icons.folder;
+                        label: "Mostrar en el Explorador";
+                        clicked => { root.viewer-reveal-in-explorer(); }
+                    }
+                }
+            }
+        }
+    }
+}

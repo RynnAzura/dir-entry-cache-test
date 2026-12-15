@@ -1,0 +1,875 @@
+import "fonts/Inter-Regular.ttf";
+import "fonts/Inter-Medium.ttf";
+import "fonts/Inter-SemiBold.ttf";
+import "fonts/Inter-Bold.ttf";
+import "fonts/GeistMono-Regular.ttf";
+import "fonts/GeistMono-Medium.ttf";
+
+import { Theme, TooltipState } from "theme.slint";
+import {
+    BreadcrumbSegment,
+    CoverCandidate,
+    FilmstripItem,
+    GalleryRow,
+    SidebarLib,
+    TileItem,
+    TimelineYearJump,
+    TrackOption,
+    ViewerMeta,
+} from "types.slint";
+import { Sidebar } from "views/sidebar.slint";
+import { TopBar } from "views/topbar.slint";
+import { GalleryView } from "views/gallery_view.slint";
+import { ViewerOverlay } from "views/viewer_overlay.slint";
+import {
+    CoverPickerModal,
+    FolderContextMenu,
+    MediaContextMenu,
+    RenameModal,
+    SettingsModal,
+    TrashConfirmModal,
+    ViewerContextMenu,
+} from "dialogs/overlays.slint";
+
+export {
+    BreadcrumbSegment,
+    CoverCandidate,
+    FilmstripItem,
+    GalleryRow,
+    SidebarLib,
+    TileItem,
+    TimelineYearJump,
+    TrackOption,
+    ViewerMeta,
+}
+
+export component AppWindow inherits Window {
+    title: "AzuraMedia Native";
+    default-font-family: Theme.font-sans;
+    preferred-width: 1280px;
+    preferred-height: 800px;
+    min-width: 820px;
+    min-height: 580px;
+    background: Theme.bg-canvas;
+
+    // Versión real de Cargo (env!("CARGO_PKG_VERSION"))
+    in-out property <string> app-version: "0.1.0";
+
+    // Estado de la galería
+    in-out property <string> active-view: "all";
+    in-out property <string> breadcrumb: "Todo";
+    in property <[BreadcrumbSegment]> breadcrumb-segments: [];
+    in-out property <string> search-query: "";
+    in-out property <bool> sidebar-collapsed: false;
+    in-out property <bool> has-back: false;
+    in-out property <bool> has-forward: false;
+    in-out property <bool> has-libraries: false;
+    in-out property <bool> is-syncing: false;
+    in-out property <string> sort-label: "Fecha ↓";
+    in-out property <int> total-files: 0;
+    in-out property <bool> is-view-empty: false;
+    in-out property <string> empty-icon: "search";
+    in-out property <string> empty-title: "";
+    in-out property <string> empty-subtitle: "";
+    in-out property <bool> empty-can-clear-search: false;
+    in-out property <string> status-text: "";
+    in-out property <string> gallery-toast: "";
+    in-out property <string> bg-task-text: "";
+    in-out property <length> card-w: 204px;
+    in-out property <length> card-h: 152px;
+    in-out property <length> list-scroll-y: 0px;
+
+    // Selección múltiple y foco de teclado
+    in-out property <int> selected-count: 0;
+    in-out property <bool> selected-all-fav: false;
+    in-out property <int> focused-media-index: -1;
+
+    in property <string> default-pictures-path: "";
+    in property <string> default-videos-path: "";
+    in property <[SidebarLib]> libraries: [];
+    in property <[GalleryRow]> gallery-rows: [];
+    in property <[TimelineYearJump]> timeline-years: [];
+
+    // Estado del visor nativo (WGPU 30 + libmpv)
+    in-out property <bool> viewer-open: false;
+    in-out property <bool> viewer-fullscreen: false;
+    in-out property <bool> viewer-hud-visible: true;
+    in-out property <bool> viewer-filmstrip-open: true;
+    in-out property <bool> viewer-is-video: false;
+    in-out property <bool> viewer-is-animated-gif: false;
+    in-out property <bool> viewer-loading: false;
+    in-out property <bool> viewer-info-open: false;
+    in-out property <bool> viewer-is-favorite: false;
+    in-out property <bool> viewer-flip-x: false;
+    in-out property <bool> viewer-dragging: false;
+    in-out property <bool> viewer-can-pan: false;
+    in-out property <bool> viewer-is-one-to-one: false;
+    in-out property <bool> viewer-is-fit: true;
+    in-out property <string> viewer-title: "";
+    in-out property <string> viewer-counter: "";
+    in-out property <string> viewer-resolution: "";
+    in-out property <string> viewer-file-size: "";
+    in-out property <string> viewer-badge: "";
+    in-out property <string> viewer-zoom-text: "100%";
+    in-out property <string> viewer-error: "";
+    in-out property <string> viewer-toast: "";
+    in-out property <image> viewer-image;
+    in-out property <ViewerMeta> viewer-meta;
+    in property <[FilmstripItem]> viewer-filmstrip: [];
+
+    // Estado de reproducción de GIF animado
+    in-out property <bool> gif-paused: false;
+    in-out property <float> gif-progress: 0.0;
+    in-out property <string> gif-frame-text: "";
+    in-out property <string> gif-speed-text: "1x";
+    in-out property <bool> gif-loop: true;
+
+    // Estado del reproductor nativo libmpv
+    in-out property <bool> mpv-paused: false;
+    in-out property <bool> mpv-muted: false;
+    in-out property <bool> mpv-loop: false;
+    in-out property <float> mpv-progress: 0.0;
+    in-out property <string> mpv-elapsed-text: "0:00";
+    in-out property <string> mpv-duration-text: "0:00";
+    in-out property <float> mpv-duration-secs: 0.0;
+    in-out property <int> mpv-volume: 100;
+    in-out property <string> mpv-speed-text: "1x";
+    in-out property <string> mpv-error: "";
+    in-out property <string> mpv-track-menu-kind: "";
+    in property <[TrackOption]> mpv-track-options: [];
+
+    // Menú contextual (archivo)
+    in-out property <bool> ctx-open: false;
+    in-out property <length> ctx-x: 0px;
+    in-out property <length> ctx-y: 0px;
+    in-out property <bool> ctx-is-favorite: false;
+
+    // Menú contextual (carpeta)
+    in-out property <bool> folder-ctx-open: false;
+    in-out property <length> folder-ctx-x: 0px;
+    in-out property <length> folder-ctx-y: 0px;
+    in-out property <bool> folder-ctx-is-root: false;
+
+    // Menú contextual (visor)
+    in-out property <bool> viewer-ctx-open: false;
+    in-out property <length> viewer-ctx-x: 0px;
+    in-out property <length> viewer-ctx-y: 0px;
+
+    // Modal de portada de carpeta
+    in-out property <bool> cover-modal-open: false;
+    in-out property <string> cover-modal-title: "";
+    in-out property <bool> cover-modal-loading: false;
+    in-out property <string> cover-modal-error: "";
+    in property <[CoverCandidate]> cover-candidates: [];
+
+    // Modal de renombrado (archivo o subcarpeta)
+    in-out property <bool> rename-open: false;
+    in-out property <string> rename-title: "Renombrar archivo";
+    in-out property <string> rename-value: "";
+    in-out property <string> rename-error: "";
+    in-out property <bool> rename-busy: false;
+
+    // Confirmación de acciones destructivas (papelera o quitar biblioteca)
+    in-out property <bool> trash-confirm-open: false;
+    in-out property <string> trash-confirm-title: "Mover a la papelera";
+    in-out property <string> trash-confirm-message: "";
+    in-out property <string> trash-confirm-label: "Mover a la papelera";
+
+    // Modal de Ajustes
+    in-out property <bool> settings-open: false;
+    in-out property <string> cache-stats-text: "Calculando...";
+    in-out property <bool> is-clearing-cache: false;
+    in-out property <int> thumb-quality: 400;
+    in-out property <string> grid-preset: "normal";
+    in-out property <string> grid-layout: "justified";
+
+    // Callbacks de galería y selección múltiple
+    callback toggle-sidebar();
+    callback select-view(string, string);
+    callback navigate-back();
+    callback navigate-forward();
+    callback open-breadcrumb(string);
+    callback add-folder();
+    callback add-specific-folder(string);
+    callback cycle-sort();
+    callback sync-now();
+    callback open-settings();
+    callback search-changed(string);
+    callback viewport-resized(float, float);
+    callback gallery-scrolled(float);
+    callback jump-timeline-row(int, float);
+    callback open-folder(string, string);
+    callback click-media(int, bool, bool);
+    callback gallery-move-focus(int, int);
+    callback rename-focused-media();
+    callback toggle-select-media(int);
+    callback select-all-media();
+    callback clear-selection();
+    callback batch-toggle-favorite();
+    callback batch-move();
+    callback batch-trash();
+    callback toggle-favorite(string);
+
+    // Callbacks de menús contextuales, portada, renombrado y confirmaciones
+    callback context-menu-media(int, float, float);
+    callback ctx-close();
+    callback ctx-open-media();
+    callback ctx-toggle-favorite();
+    callback ctx-reveal();
+    callback ctx-rename();
+    callback ctx-move();
+    callback ctx-trash();
+
+    callback context-menu-folder(string, string, float, float);
+    callback folder-ctx-close();
+    callback folder-ctx-open-dir();
+    callback folder-ctx-reveal();
+    callback folder-ctx-cover();
+    callback folder-ctx-rename();
+    callback folder-ctx-remove-lib();
+
+    callback cover-modal-close();
+    callback cover-select(string);
+    callback cover-reset();
+
+    callback rename-edited(string);
+    callback rename-cancel();
+    callback rename-confirm(string);
+    callback trash-cancel();
+    callback trash-confirm();
+
+    // Callbacks de Ajustes
+    callback settings-close();
+    callback settings-remove-library(int);
+    callback settings-clear-cache();
+    callback settings-set-thumb-quality(int);
+    callback settings-set-grid-preset(string);
+    callback settings-set-grid-layout(string);
+
+    // Callbacks del visor GPU
+    callback viewer-close();
+    callback viewer-toggle-fullscreen();
+    callback viewer-toggle-filmstrip();
+    callback viewer-copy-image();
+    callback viewer-copy-path();
+    callback viewer-jump-to(int);
+    callback viewer-pointer-activity(float);
+    callback viewer-navigate(int);
+    callback viewer-stage-resized(float, float);
+    callback viewer-wheel(float, float, float);
+    callback viewer-pan-start(float, float);
+    callback viewer-pan-move(float, float);
+    callback viewer-pan-end();
+    callback viewer-zoom-step(float);
+    callback viewer-fit-zoom();
+    callback viewer-toggle-one-to-one(float, float);
+    callback viewer-rotate(int);
+    callback viewer-flip-x-toggle();
+    callback viewer-toggle-info();
+    callback viewer-toggle-favorite();
+    callback viewer-toggle-gif-pause();
+    callback gif-step(int);
+    callback gif-seek(float);
+    callback gif-cycle-speed();
+    callback gif-toggle-loop();
+    callback viewer-trash-current();
+    callback viewer-reveal-in-explorer();
+    callback viewer-ctx-state-changed(bool);
+
+    // Callbacks del reproductor libmpv
+    callback mpv-toggle-play();
+    callback mpv-stage-clicked();
+    callback mpv-seek-start(float);
+    callback mpv-seek-move(float);
+    callback mpv-seek-end(float);
+    callback mpv-seek-relative(float);
+    callback mpv-frame-step(int);
+    callback mpv-set-volume(int);
+    callback mpv-vol-drag-changed(bool);
+    callback mpv-toggle-mute();
+    callback mpv-toggle-loop();
+    callback mpv-cycle-speed();
+    callback mpv-cycle-audio();
+    callback mpv-cycle-subs();
+    callback mpv-open-track-menu(string);
+    callback mpv-select-track(int);
+    callback mpv-close-track-menu();
+
+    property <bool> any-modal-open: root.trash-confirm-open
+        || root.settings-open
+        || root.rename-open
+        || root.cover-modal-open;
+
+    changed any-modal-open => {
+        TooltipState.text = "";
+    }
+
+    changed viewer-open => {
+        TooltipState.text = "";
+    }
+
+    changed viewer-hud-visible => {
+        if !self.viewer-hud-visible {
+            TooltipState.text = "";
+        }
+    }
+
+    changed viewer-ctx-open => {
+        TooltipState.text = "";
+        root.viewer-ctx-state-changed(self.viewer-ctx-open);
+    }
+
+    changed list-scroll-y => {
+        root.gallery-scrolled(self.list-scroll-y / 1px);
+    }
+
+    public function focus-root() {
+        root-focus.focus();
+    }
+
+    public function focus-viewer() {
+        viewer-overlay.focus();
+    }
+
+    public function focus-rename() {
+        rename-modal.focus-input();
+    }
+
+    public function focus-trash() {
+        trash-modal.focus-modal();
+    }
+
+    public function scroll-to-row(row: int) {
+        gallery-view.scroll-to-row(row);
+    }
+
+    public function ensure-row-visible(row: int) {
+        gallery-view.ensure-row-visible(row);
+    }
+
+    root-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.trash-confirm-open {
+                    root.trash-cancel();
+                    return accept;
+                }
+                if root.cover-modal-open {
+                    root.cover-modal-close();
+                    return accept;
+                }
+                if root.rename-open {
+                    if !root.rename-busy {
+                        root.rename-cancel();
+                    }
+                    return accept;
+                }
+                if root.viewer-ctx-open {
+                    root.viewer-ctx-open = false;
+                    return accept;
+                }
+                if root.mpv-track-menu-kind != "" {
+                    root.mpv-close-track-menu();
+                    return accept;
+                }
+                if root.folder-ctx-open {
+                    root.folder-ctx-close();
+                    return accept;
+                }
+                if root.ctx-open {
+                    root.ctx-close();
+                    return accept;
+                }
+                if root.settings-open {
+                    root.settings-close();
+                    return accept;
+                }
+                if root.viewer-open {
+                    if root.viewer-fullscreen {
+                        root.viewer-toggle-fullscreen();
+                    } else {
+                        root.viewer-close();
+                    }
+                    return accept;
+                }
+                if root.selected-count > 0 {
+                    root.clear-selection();
+                    return accept;
+                }
+                if root.focused-media-index >= 0 {
+                    root.focused-media-index = -1;
+                    return accept;
+                }
+                if root.search-query != "" {
+                    root.search-query = "";
+                    root.search-changed("");
+                    root-focus.focus();
+                    return accept;
+                }
+                if top-bar.search-has-focus {
+                    root-focus.focus();
+                    return accept;
+                }
+            }
+
+            if root.trash-confirm-open {
+                if event.text == Key.Return {
+                    root.trash-confirm();
+                    return accept;
+                }
+                return accept;
+            }
+            if root.cover-modal-open || root.settings-open || root.rename-open {
+                return accept;
+            }
+
+            if root.viewer-open && !root.any-modal-open && !root.viewer-ctx-open && event.text == Key.F11 {
+                root.viewer-toggle-fullscreen();
+                return accept;
+            }
+
+            if !root.viewer-open && !root.any-modal-open && !root.ctx-open && !root.folder-ctx-open {
+                if event.modifiers.control && (event.text == "f" || event.text == "F" || event.text == "\u{0006}") {
+                    top-bar.focus-search();
+                    return accept;
+                }
+                if (event.text == Key.F5 || (event.modifiers.control && (event.text == "r" || event.text == "R" || event.text == "\u{0012}"))) && !root.is-syncing {
+                    root.sync-now();
+                    return accept;
+                }
+                if !top-bar.search-has-focus {
+                    if event.modifiers.control && (event.text == "a" || event.text == "A" || event.text == "\u{0001}") {
+                        root.select-all-media();
+                        return accept;
+                    }
+                    if event.text == Key.Delete && root.selected-count > 0 {
+                        root.batch-trash();
+                        return accept;
+                    }
+                    if (event.text == Key.Backspace || (event.modifiers.alt && event.text == Key.LeftArrow)) && root.has-back {
+                        root.navigate-back();
+                        return accept;
+                    }
+                    if event.modifiers.alt && event.text == Key.RightArrow && root.has-forward {
+                        root.navigate-forward();
+                        return accept;
+                    }
+                    if !event.modifiers.alt && !event.modifiers.control {
+                        if event.text == Key.LeftArrow {
+                            root.gallery-move-focus(-1, 0);
+                            return accept;
+                        }
+                        if event.text == Key.RightArrow {
+                            root.gallery-move-focus(1, 0);
+                            return accept;
+                        }
+                        if event.text == Key.UpArrow {
+                            root.gallery-move-focus(0, -1);
+                            return accept;
+                        }
+                        if event.text == Key.DownArrow {
+                            root.gallery-move-focus(0, 1);
+                            return accept;
+                        }
+                        if event.text == Key.Home {
+                            root.gallery-move-focus(-999999, 0);
+                            return accept;
+                        }
+                        if event.text == Key.End {
+                            root.gallery-move-focus(999999, 0);
+                            return accept;
+                        }
+                        if event.text == Key.Return && root.focused-media-index >= 0 {
+                            root.click-media(root.focused-media-index, false, false);
+                            return accept;
+                        }
+                        if event.text == " " && root.focused-media-index >= 0 {
+                            root.toggle-select-media(root.focused-media-index);
+                            return accept;
+                        }
+                        if event.text == Key.F2 && root.focused-media-index >= 0 {
+                            root.rename-focused-media();
+                            return accept;
+                        }
+                    }
+                }
+            }
+
+            reject
+        }
+
+        HorizontalLayout {
+            width: 100%;
+            height: 100%;
+
+            if !root.sidebar-collapsed: Sidebar {
+                active-view: root.active-view;
+                libraries: root.libraries;
+                settings-open: root.settings-open;
+                app-version: root.app-version;
+                select-view(v, lbl) => { root.select-view(v, lbl); }
+                add-folder => { root.add-folder(); }
+                open-settings => { root.open-settings(); }
+                context-menu-folder(p, n, mx, my) => { root.context-menu-folder(p, n, mx, my); }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 0px;
+
+                top-bar := TopBar {
+                    active-view: root.active-view;
+                    sidebar-collapsed: root.sidebar-collapsed;
+                    has-back: root.has-back;
+                    has-forward: root.has-forward;
+                    breadcrumb: root.breadcrumb;
+                    breadcrumb-segments: root.breadcrumb-segments;
+                    total-files: root.total-files;
+                    grid-layout: root.grid-layout;
+                    sort-label: root.sort-label;
+                    is-syncing: root.is-syncing;
+                    search-query <=> root.search-query;
+                    toggle-sidebar => { root.toggle-sidebar(); }
+                    navigate-back => { root.navigate-back(); }
+                    navigate-forward => { root.navigate-forward(); }
+                    open-breadcrumb(p) => { root.open-breadcrumb(p); }
+                    search-changed(q) => { root.search-changed(q); }
+                    clear-search => {
+                        root.search-query = "";
+                        root.search-changed("");
+                        root-focus.focus();
+                    }
+                    set-grid-layout(l) => { root.settings-set-grid-layout(l); }
+                    cycle-sort => { root.cycle-sort(); }
+                    sync-now => { root.sync-now(); }
+                    add-folder => { root.add-folder(); }
+                }
+
+                gallery-view := GalleryView {
+                    vertical-stretch: 1;
+                    has-libraries: root.has-libraries;
+                    is-view-empty: root.is-view-empty;
+                    empty-icon: root.empty-icon;
+                    empty-title: root.empty-title;
+                    empty-subtitle: root.empty-subtitle;
+                    empty-can-clear-search: root.empty-can-clear-search;
+                    has-back: root.has-back;
+                    default-pictures-path: root.default-pictures-path;
+                    default-videos-path: root.default-videos-path;
+                    gallery-rows: root.gallery-rows;
+                    timeline-years: root.timeline-years;
+                    card-w: root.card-w;
+                    card-h: root.card-h;
+                    selected-count: root.selected-count;
+                    selected-all-fav: root.selected-all-fav;
+                    focused-media-index: root.focused-media-index;
+                    viewer-open: root.viewer-open;
+                    is-syncing: root.is-syncing;
+                    status-text: root.status-text;
+                    gallery-toast: root.gallery-toast;
+                    bg-task-text: root.bg-task-text;
+                    total-files: root.total-files;
+                    grid-preset: root.grid-preset;
+                    list-scroll-y <=> root.list-scroll-y;
+                    viewport-resized(w, h) => { root.viewport-resized(w, h); }
+                    add-folder => { root.add-folder(); }
+                    add-specific-folder(p) => { root.add-specific-folder(p); }
+                    navigate-back => { root.navigate-back(); }
+                    clear-search => {
+                        root.search-query = "";
+                        root.search-changed("");
+                        root-focus.focus();
+                    }
+                    open-folder(p, n) => { root.open-folder(p, n); }
+                    click-media(idx, c, s) => { root.click-media(idx, c, s); }
+                    toggle-select-media(idx) => { root.toggle-select-media(idx); }
+                    toggle-favorite(p) => { root.toggle-favorite(p); }
+                    context-menu-media(idx, mx, my) => { root.context-menu-media(idx, mx, my); }
+                    context-menu-folder(p, n, mx, my) => { root.context-menu-folder(p, n, mx, my); }
+                    jump-timeline-row(r, y) => { root.jump-timeline-row(r, y); }
+                    batch-toggle-favorite => { root.batch-toggle-favorite(); }
+                    batch-move => { root.batch-move(); }
+                    batch-trash => { root.batch-trash(); }
+                    clear-selection => { root.clear-selection(); }
+                    set-grid-preset(p) => { root.settings-set-grid-preset(p); }
+                }
+            }
+        }
+
+        // Visor nativo (WGPU 30 + libmpv)
+        viewer-overlay := ViewerOverlay {
+            x: 0px;
+            y: 0px;
+            width: root.width;
+            height: root.height;
+            modal-open: root.any-modal-open;
+            viewer-ctx-open: root.viewer-ctx-open;
+            viewer-open: root.viewer-open;
+            viewer-has-multiple: root.total-files > 1;
+            viewer-fullscreen: root.viewer-fullscreen;
+            viewer-hud-visible: root.viewer-hud-visible;
+            viewer-filmstrip-open: root.viewer-filmstrip-open;
+            viewer-is-video: root.viewer-is-video;
+            viewer-is-animated-gif: root.viewer-is-animated-gif;
+            viewer-loading: root.viewer-loading;
+            viewer-info-open: root.viewer-info-open;
+            viewer-is-favorite: root.viewer-is-favorite;
+            viewer-flip-x: root.viewer-flip-x;
+            viewer-dragging: root.viewer-dragging;
+            viewer-can-pan: root.viewer-can-pan;
+            viewer-is-one-to-one: root.viewer-is-one-to-one;
+            viewer-is-fit: root.viewer-is-fit;
+            viewer-title: root.viewer-title;
+            viewer-counter: root.viewer-counter;
+            viewer-resolution: root.viewer-resolution;
+            viewer-file-size: root.viewer-file-size;
+            viewer-badge: root.viewer-badge;
+            viewer-zoom-text: root.viewer-zoom-text;
+            viewer-error: root.viewer-error;
+            viewer-toast: root.viewer-toast;
+            viewer-image: root.viewer-image;
+            viewer-meta: root.viewer-meta;
+            viewer-filmstrip: root.viewer-filmstrip;
+            gif-paused: root.gif-paused;
+            gif-progress: root.gif-progress;
+            gif-frame-text: root.gif-frame-text;
+            gif-speed-text: root.gif-speed-text;
+            gif-loop: root.gif-loop;
+            mpv-paused: root.mpv-paused;
+            mpv-muted: root.mpv-muted;
+            mpv-loop: root.mpv-loop;
+            mpv-progress: root.mpv-progress;
+            mpv-elapsed-text: root.mpv-elapsed-text;
+            mpv-duration-text: root.mpv-duration-text;
+            mpv-duration-secs: root.mpv-duration-secs;
+            mpv-volume: root.mpv-volume;
+            mpv-speed-text: root.mpv-speed-text;
+            mpv-error: root.mpv-error;
+            mpv-track-menu-kind: root.mpv-track-menu-kind;
+            mpv-track-options: root.mpv-track-options;
+            viewer-close => { root.viewer-close(); }
+            viewer-toggle-fullscreen => { root.viewer-toggle-fullscreen(); }
+            viewer-toggle-filmstrip => { root.viewer-toggle-filmstrip(); }
+            viewer-copy-image => { root.viewer-copy-image(); }
+            viewer-copy-path => { root.viewer-copy-path(); }
+            viewer-jump-to(i) => { root.viewer-jump-to(i); }
+            viewer-pointer-activity(py) => { root.viewer-pointer-activity(py); }
+            viewer-navigate(d) => { root.viewer-navigate(d); }
+            viewer-stage-resized(w, h) => { root.viewer-stage-resized(w, h); }
+            viewer-wheel(dy, mx, my) => { root.viewer-wheel(dy, mx, my); }
+            viewer-pan-start(mx, my) => { root.viewer-pan-start(mx, my); }
+            viewer-pan-move(mx, my) => { root.viewer-pan-move(mx, my); }
+            viewer-pan-end => { root.viewer-pan-end(); }
+            viewer-zoom-step(f) => { root.viewer-zoom-step(f); }
+            viewer-fit-zoom => { root.viewer-fit-zoom(); }
+            viewer-toggle-one-to-one(mx, my) => { root.viewer-toggle-one-to-one(mx, my); }
+            viewer-rotate(d) => { root.viewer-rotate(d); }
+            viewer-flip-x-toggle => { root.viewer-flip-x-toggle(); }
+            viewer-toggle-info => { root.viewer-toggle-info(); }
+            viewer-toggle-favorite => { root.viewer-toggle-favorite(); }
+            viewer-toggle-gif-pause => { root.viewer-toggle-gif-pause(); }
+            gif-step(d) => { root.gif-step(d); }
+            gif-seek(r) => { root.gif-seek(r); }
+            gif-cycle-speed => { root.gif-cycle-speed(); }
+            gif-toggle-loop => { root.gif-toggle-loop(); }
+            viewer-trash-current => { root.viewer-trash-current(); }
+            viewer-reveal-in-explorer => { root.viewer-reveal-in-explorer(); }
+            viewer-context-menu(mx, my) => {
+                root.viewer-ctx-x = mx * 1px;
+                root.viewer-ctx-y = my * 1px;
+                root.viewer-ctx-open = true;
+            }
+            viewer-ctx-close => {
+                root.viewer-ctx-open = false;
+            }
+            mpv-toggle-play => { root.mpv-toggle-play(); }
+            mpv-stage-clicked => { root.mpv-stage-clicked(); }
+            mpv-seek-start(r) => { root.mpv-seek-start(r); }
+            mpv-seek-move(r) => { root.mpv-seek-move(r); }
+            mpv-seek-end(r) => { root.mpv-seek-end(r); }
+            mpv-seek-relative(d) => { root.mpv-seek-relative(d); }
+            mpv-frame-step(d) => { root.mpv-frame-step(d); }
+            mpv-set-volume(v) => { root.mpv-set-volume(v); }
+            mpv-vol-drag-changed(d) => { root.mpv-vol-drag-changed(d); }
+            mpv-toggle-mute => { root.mpv-toggle-mute(); }
+            mpv-toggle-loop => { root.mpv-toggle-loop(); }
+            mpv-cycle-speed => { root.mpv-cycle-speed(); }
+            mpv-cycle-audio => { root.mpv-cycle-audio(); }
+            mpv-cycle-subs => { root.mpv-cycle-subs(); }
+            mpv-open-track-menu(k) => { root.mpv-open-track-menu(k); }
+            mpv-select-track(id) => { root.mpv-select-track(id); }
+            mpv-close-track-menu => { root.mpv-close-track-menu(); }
+        }
+
+        // Menús contextuales y modales (TrashConfirmModal va después de SettingsModal para confirmar "Quitar biblioteca")
+        if root.ctx-open: MediaContextMenu {
+            width: root.width;
+            height: root.height;
+            anchor-x: root.ctx-x;
+            anchor-y: root.ctx-y;
+            is-favorite: root.ctx-is-favorite;
+            close => { root.ctx-close(); }
+            open-media => { root.ctx-open-media(); }
+            toggle-favorite => { root.ctx-toggle-favorite(); }
+            reveal => { root.ctx-reveal(); }
+            rename => { root.ctx-rename(); }
+            move-item => { root.ctx-move(); }
+            trash => { root.ctx-trash(); }
+        }
+
+        if root.folder-ctx-open: FolderContextMenu {
+            width: root.width;
+            height: root.height;
+            anchor-x: root.folder-ctx-x;
+            anchor-y: root.folder-ctx-y;
+            is-root: root.folder-ctx-is-root;
+            close => { root.folder-ctx-close(); }
+            open-dir => { root.folder-ctx-open-dir(); }
+            reveal => { root.folder-ctx-reveal(); }
+            choose-cover => { root.folder-ctx-cover(); }
+            rename => { root.folder-ctx-rename(); }
+            remove-lib => { root.folder-ctx-remove-lib(); }
+        }
+
+        if root.viewer-ctx-open && root.viewer-open: ViewerContextMenu {
+            width: root.width;
+            height: root.height;
+            anchor-x: root.viewer-ctx-x;
+            anchor-y: root.viewer-ctx-y;
+            is-favorite: root.viewer-is-favorite;
+            is-video: root.viewer-is-video;
+            info-open: root.viewer-info-open;
+            close => { root.viewer-ctx-open = false; }
+            copy-image => {
+                root.viewer-ctx-open = false;
+                root.viewer-copy-image();
+            }
+            copy-path => {
+                root.viewer-ctx-open = false;
+                root.viewer-copy-path();
+            }
+            toggle-favorite => {
+                root.viewer-ctx-open = false;
+                root.viewer-toggle-favorite();
+            }
+            rotate-cw => {
+                root.viewer-ctx-open = false;
+                root.viewer-rotate(1);
+            }
+            toggle-info => {
+                root.viewer-ctx-open = false;
+                root.viewer-toggle-info();
+            }
+            reveal => {
+                root.viewer-ctx-open = false;
+                root.viewer-reveal-in-explorer();
+            }
+            trash => {
+                root.viewer-ctx-open = false;
+                root.viewer-trash-current();
+            }
+        }
+
+        if root.cover-modal-open: CoverPickerModal {
+            width: root.width;
+            height: root.height;
+            folder-title: root.cover-modal-title;
+            candidates: root.cover-candidates;
+            loading: root.cover-modal-loading;
+            error-text: root.cover-modal-error;
+            close => { root.cover-modal-close(); }
+            reset => { root.cover-reset(); }
+            select(p) => { root.cover-select(p); }
+        }
+
+        rename-modal := RenameModal {
+            width: root.width;
+            height: root.height;
+            open: root.rename-open;
+            title: root.rename-title;
+            value <=> root.rename-value;
+            error-text: root.rename-error;
+            busy: root.rename-busy;
+            edited(v) => { root.rename-edited(v); }
+            cancel => { root.rename-cancel(); }
+            confirm(v) => { root.rename-confirm(v); }
+        }
+
+        if root.settings-open: SettingsModal {
+            width: root.width;
+            height: root.height;
+            libraries: root.libraries;
+            cache-stats-text: root.cache-stats-text;
+            thumb-quality: root.thumb-quality;
+            grid-layout: root.grid-layout;
+            grid-preset: root.grid-preset;
+            is-syncing: root.is-syncing;
+            is-clearing-cache: root.is-clearing-cache;
+            app-version: root.app-version;
+            close => { root.settings-close(); }
+            sync-now => { root.sync-now(); }
+            add-folder => { root.add-folder(); }
+            remove-library(id) => { root.settings-remove-library(id); }
+            clear-cache => { root.settings-clear-cache(); }
+            set-thumb-quality(q) => { root.settings-set-thumb-quality(q); }
+            set-grid-layout(l) => { root.settings-set-grid-layout(l); }
+            set-grid-preset(p) => { root.settings-set-grid-preset(p); }
+        }
+
+        trash-modal := TrashConfirmModal {
+            width: root.width;
+            height: root.height;
+            open: root.trash-confirm-open;
+            title: root.trash-confirm-title;
+            message: root.trash-confirm-message;
+            confirm-label: root.trash-confirm-label;
+            cancel => { root.trash-cancel(); }
+            confirm => { root.trash-confirm(); }
+        }
+
+        // Tooltip global flotante (sin restricciones de airspace al renderizar video en WGPU)
+        Rectangle {
+            visible: TooltipState.text != "";
+            opacity: self.visible ? 1.0 : 0.0;
+            animate opacity { delay: 300ms; duration: 100ms; easing: ease-out; }
+            x: clamp(
+                TooltipState.anchor-x - self.width / 2,
+                8px,
+                max(8px, root.width - self.width - 8px),
+            );
+            y: clamp(
+                TooltipState.show-above ? (TooltipState.anchor-y - self.height) : TooltipState.anchor-y,
+                8px,
+                max(8px, root.height - self.height - 8px),
+            );
+            width: min(tip-row.preferred-width, max(80px, root.width - 16px));
+            height: 28px;
+            clip: true;
+            border-radius: Theme.radius-sm;
+            background: Theme.bg-overlay;
+            border-width: 1px;
+            border-color: Theme.border-default;
+
+            tip-row := HorizontalLayout {
+                width: 100%;
+                height: 28px;
+                padding-left: 10px;
+                padding-right: 10px;
+                alignment: center;
+                Text {
+                    text: TooltipState.text;
+                    color: Theme.text-primary;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}

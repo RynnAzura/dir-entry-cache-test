@@ -1,0 +1,115 @@
+// Sistema de diseño centralizado de AzuraMedia Native
+// Paleta negro profundo estilo AzuraMedia Sync: lienzo obsidiana, capas oscuras neutras y contraste WCAG AA.
+
+export global Theme {
+    // Tipografía embebida (ui/fonts/)
+    out property <string> font-sans: "Inter";
+    out property <string> font-mono: "Geist Mono";
+
+    // Escala tipográfica centralizada (base 14 px estilo AzuraMedia Sync)
+    out property <length> font-2xs: 11px;
+    out property <length> font-xs: 12px;
+    out property <length> font-sm: 13px;
+    out property <length> font-base: 14px;
+    out property <length> font-md: 15px;
+    out property <length> font-lg: 16.5px;
+    out property <length> font-xl: 20px;
+
+    // Superficies (negro profundo + capas oscuras neutras)
+    out property <color> bg-viewer: #000000;
+    out property <color> bg-canvas: #050506;
+    out property <color> bg-panel: #0c0c0e;
+    out property <color> bg-surface: #111114;
+    out property <color> bg-surface-deep: #070709;
+    out property <color> bg-section: #ffffff05;
+    out property <color> bg-card: #121215;
+    out property <color> bg-card-hover: #1a1a1f;
+    out property <color> bg-card-pressed: #222228;
+    out property <color> bg-overlay: #0e0e11f5;
+    out property <color> bg-error-card: #101014ee;
+    out property <color> bg-hud: #0a0a0cd8;
+    out property <color> bg-hud-solid: #0c0c0ff2;
+    out property <color> bg-hud-pill: #0b0b0de0;
+    out property <color> bg-hud-button: #ffffff0a;
+    out property <color> bg-hud-button-hover: #ffffff18;
+    out property <color> bg-filmstrip-thumb: #121216;
+    out property <color> bg-input: #070709;
+    out property <color> bg-backdrop: #000000c8;
+    out property <color> bg-backdrop-modal: #000000bc;
+    out property <color> bg-pill: #ffffff0e;
+    out property <color> bg-chip: #ffffff07;
+    out property <color> bg-track: #ffffff24;
+    out property <color> bg-badge-dark: #000000a8;
+    out property <color> bg-scrim-light: #00000060;
+    out property <color> bg-scrim: #00000080;
+    out property <color> bg-scrim-hover: #000000c4;
+    out property <color> bg-gradient-start: #00000000;
+    out property <color> bg-gradient-mid: #00000094;
+    out property <color> bg-gradient-end: #000000d6;
+
+    // Bordes y divisores sutiles (1 px interior)
+    out property <color> border-subtle: #ffffff0d;
+    out property <color> border-default: #ffffff16;
+    out property <color> border-strong: #ffffff26;
+    out property <color> border-light-strong: #ffffff99;
+    out property <color> focus-ring: #6ba0ff;
+
+    // Tipografía (contraste >= 4.6:1 sobre fondos oscuros)
+    out property <color> text-bright: #ffffff;
+    out property <color> text-primary: #f2f3f5;
+    out property <color> text-subtle: #d2d4dc;
+    out property <color> text-secondary: #989ca6;
+    out property <color> text-muted: #727682;
+    out property <color> text-on-accent: #050608;
+
+    // Iconos placeholders / decorativos
+    out property <color> icon-placeholder: #ffffff14;
+    out property <color> icon-folder-muted: #727682;
+
+    // Colores semánticos
+    out property <color> accent: #4f8cff;
+    out property <color> accent-hover: #6ba0ff;
+    out property <color> accent-pressed: #3b78eb;
+    out property <color> accent-soft: #4f8cff1c;
+    out property <color> accent-soft-hover: #4f8cff2c;
+    out property <color> accent-soft-pressed: #4f8cff3e;
+    out property <color> accent-border: #4f8cff6b;
+    out property <color> accent-hover-border: #4f8cff9e;
+    out property <color> bg-selection-tint: #4f8cff1c;
+    out property <color> bg-raw-badge: #4f8cffd8;
+
+    out property <color> danger: #ff6b6b;
+    out property <color> danger-text: #ff8a8a;
+    out property <color> danger-soft: #ff5c5c1c;
+    out property <color> danger-soft-hover: #ff5c5c30;
+    out property <color> danger-soft-pressed: #ff5c5c44;
+    out property <color> danger-border: #ff5c5c4a;
+
+    out property <color> favorite: #ff4d5e;
+    out property <color> video-badge: #dc3545e0;
+
+    // Estados neutros interactivos
+    out property <color> control-bg: #ffffff09;
+    out property <color> control-hover: #ffffff12;
+    out property <color> control-pressed: #ffffff1d;
+
+    // Scrollbar oscura minimalista (DarkScrollBar)
+    out property <color> scrollbar-track-hover: #ffffff07;
+    out property <color> scrollbar-thumb: #ffffff26;
+    out property <color> scrollbar-thumb-hover: #ffffff48;
+    out property <color> scrollbar-thumb-drag: #ffffff6b;
+
+    // Escala de radios consistente
+    out property <length> radius-sm: 6px;
+    out property <length> radius-md: 8px;
+    out property <length> radius-lg: 12px;
+    out property <length> radius-xl: 16px;
+    out property <length> radius-pill: 999px;
+}
+
+export global TooltipState {
+    in-out property <string> text: "";
+    in-out property <length> anchor-x: 0px;
+    in-out property <length> anchor-y: 0px;
+    in-out property <bool> show-above: false;
+}

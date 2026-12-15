@@ -1,0 +1,691 @@
+// Área de galería: bienvenida, estado vacío, lista virtualizada, años, selección y barra de estado.
+import { ListView } from "std-widgets.slint";
+import { Theme, TooltipState } from "../theme.slint";
+import { Icons } from "../icons.slint";
+import { GalleryRow, TimelineYearJump } from "../types.slint";
+import { DarkScrollBar, SvgIcon, ToolbarButton } from "../components/widgets.slint";
+import { TileCard } from "../components/tile_card.slint";
+
+component StateCard inherits Rectangle {
+    border-radius: Theme.radius-xl;
+    background: Theme.bg-panel;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+}
+
+component DensityChip inherits Rectangle {
+    in property <string> label;
+    in property <string> tip;
+    in property <bool> active;
+    callback clicked();
+
+    width: 24px;
+    height: 20px;
+    border-radius: 4px;
+    background: root.active
+        ? Theme.accent-soft
+        : (ta.pressed ? Theme.control-pressed : (ta.has-hover ? Theme.control-hover : transparent));
+    border-width: fs.has-focus ? 1.5px : 0px;
+    border-color: Theme.focus-ring;
+    animate background { duration: 100ms; easing: ease-out; }
+
+    accessible-role: radio-button;
+    accessible-label: root.tip;
+    accessible-checked: root.active;
+    accessible-action-default => { root.clicked(); }
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            changed has-hover => {
+                if self.has-hover {
+                    TooltipState.text = root.tip;
+                    TooltipState.anchor-x = root.absolute-position.x + root.width / 2;
+                    TooltipState.anchor-y = root.absolute-position.y - 6px;
+                    TooltipState.show-above = true;
+                } else if TooltipState.text == root.tip {
+                    TooltipState.text = "";
+                }
+            }
+            clicked => {
+                TooltipState.text = "";
+                root.clicked();
+            }
+        }
+    }
+
+    Text {
+        text: root.label;
+        font-family: Theme.font-mono;
+        color: root.active ? Theme.accent-hover : Theme.text-muted;
+        font-size: Theme.font-2xs;
+        font-weight: root.active ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component GalleryView inherits VerticalLayout {
+    in property <bool> has-libraries;
+    in property <bool> is-view-empty;
+    in property <string> empty-icon;
+    in property <string> empty-title;
+    in property <string> empty-subtitle;
+    in property <bool> empty-can-clear-search;
+    in property <bool> has-back;
+    in property <string> default-pictures-path;
+    in property <string> default-videos-path;
+    in property <[GalleryRow]> gallery-rows;
+    in property <[TimelineYearJump]> timeline-years;
+    in property <length> card-w;
+    in property <length> card-h;
+    in property <int> selected-count;
+    in property <bool> selected-all-fav;
+    in property <int> focused-media-index: -1;
+    in property <bool> viewer-open;
+    in property <bool> is-syncing;
+    in property <string> status-text;
+    in property <string> gallery-toast: "";
+    in property <string> bg-task-text;
+    in property <int> total-files;
+    in property <string> grid-preset;
+    in-out property <length> list-scroll-y;
+
+    callback viewport-resized(float, float);
+    callback add-folder();
+    callback add-specific-folder(string);
+    callback navigate-back();
+    callback clear-search();
+    callback open-folder(string, string);
+    callback click-media(int, bool, bool);
+    callback toggle-select-media(int);
+    callback toggle-favorite(string);
+    callback context-menu-media(int, float, float);
+    callback context-menu-folder(string, string, float, float);
+    callback jump-timeline-row(int, float);
+    callback batch-toggle-favorite();
+    callback batch-move();
+    callback batch-trash();
+    callback clear-selection();
+    callback set-grid-preset(string);
+
+    public function scroll-to-row(row: int) {
+        if row <= 0 {
+            root.list-scroll-y = 0px;
+            gallery-list.ensure-row-visible(0, ScrollBehavior.instant);
+        } else {
+            gallery-list.ensure-row-visible(
+                min(max(0, root.gallery-rows.length - 1), row + 24),
+                ScrollBehavior.instant,
+            );
+            gallery-list.ensure-row-visible(row, ScrollBehavior.instant);
+        }
+    }
+
+    public function ensure-row-visible(row: int) {
+        if root.gallery-rows.length > 0 {
+            gallery-list.ensure-row-visible(
+                clamp(row, 0, root.gallery-rows.length - 1),
+                ScrollBehavior.instant,
+            );
+        }
+    }
+
+    property <bool> has-selection: root.selected-count > 0;
+    property <string> total-label: root.total-files == 1 ? "1 elemento" : root.total-files + " elementos";
+    property <string> selected-label: root.selected-count == 1 ? "1 seleccionado" : root.selected-count + " seleccionados";
+
+    spacing: 0px;
+
+    gallery-box := Rectangle {
+        vertical-stretch: 1;
+        background: Theme.bg-canvas;
+
+        changed width => {
+            root.viewport-resized(self.width / 1px, self.height / 1px);
+        }
+        changed height => {
+            root.viewport-resized(self.width / 1px, self.height / 1px);
+        }
+
+        if !root.has-libraries: VerticalLayout {
+            alignment: center;
+            padding: 32px;
+
+            HorizontalLayout {
+                alignment: center;
+
+                StateCard {
+                    width: min(480px, max(280px, gallery-box.width - 64px));
+
+                    VerticalLayout {
+                        padding: 28px;
+                        spacing: 14px;
+
+                        Rectangle {
+                            width: 40px;
+                            height: 40px;
+                            border-radius: Theme.radius-md;
+                            background: Theme.accent-soft;
+                            border-width: 1px;
+                            border-color: Theme.accent-border.with-alpha(0.35);
+
+                            SvgIcon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                width: 20px;
+                                height: 20px;
+                                commands: Icons.brand-gallery;
+                                icon-color: Theme.accent-hover;
+                            }
+                        }
+
+                        Text {
+                            text: "Bienvenido a AzuraMedia Native";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-xl;
+                            font-weight: 600;
+                            letter-spacing: -0.3px;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: "Galería 100% nativa en Rust + Slint + OpenGL + libmpv con su propia base de datos independiente. Añade una carpeta para indexar tus fotos y videos.";
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-base;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            padding-top: 6px;
+                            alignment: start;
+
+                            ToolbarButton {
+                                icon-path: Icons.plus;
+                                label: "Elegir carpeta...";
+                                primary: true;
+                                clicked => { root.add-folder(); }
+                            }
+
+                            if root.default-pictures-path != "": ToolbarButton {
+                                label: "+ Imágenes";
+                                tooltip: "Añadir la carpeta Imágenes del usuario";
+                                clicked => { root.add-specific-folder(root.default-pictures-path); }
+                            }
+
+                            if root.default-videos-path != "": ToolbarButton {
+                                label: "+ Videos";
+                                tooltip: "Añadir la carpeta Videos del usuario";
+                                clicked => { root.add-specific-folder(root.default-videos-path); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.has-libraries && root.is-view-empty: VerticalLayout {
+            alignment: center;
+            padding: 32px;
+
+            HorizontalLayout {
+                alignment: center;
+
+                StateCard {
+                    width: min(400px, max(260px, gallery-box.width - 64px));
+
+                    VerticalLayout {
+                        padding: 28px;
+                        spacing: 12px;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 48px;
+                                height: 48px;
+                                border-radius: Theme.radius-lg;
+                                background: Theme.bg-section;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+
+                                SvgIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 24px;
+                                    height: 24px;
+                                    commands: root.empty-icon == "favs" ? Icons.heart
+                                        : root.empty-icon == "video" ? Icons.video
+                                        : root.empty-icon == "gif" ? Icons.gif
+                                        : root.empty-icon == "image" ? Icons.image
+                                        : root.empty-icon == "folder" ? Icons.folder
+                                        : root.empty-icon == "library" ? Icons.brand-gallery
+                                        : Icons.search;
+                                    icon-color: Theme.text-muted;
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.empty-title;
+                            color: Theme.text-primary;
+                            font-size: Theme.font-lg;
+                            font-weight: 600;
+                            letter-spacing: -0.2px;
+                            horizontal-alignment: center;
+                        }
+
+                        Text {
+                            text: root.empty-subtitle;
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-sm;
+                            wrap: char-wrap;
+                            horizontal-alignment: center;
+                        }
+
+                        if root.empty-can-clear-search || root.has-back: HorizontalLayout {
+                            alignment: center;
+                            padding-top: 6px;
+                            spacing: 10px;
+
+                            if root.empty-can-clear-search: ToolbarButton {
+                                label: "Limpiar búsqueda";
+                                primary: true;
+                                clicked => { root.clear-search(); }
+                            }
+
+                            if root.has-back && !root.empty-can-clear-search: ToolbarButton {
+                                icon-path: Icons.arrow-left;
+                                label: "Volver";
+                                clicked => { root.navigate-back(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        gallery-list := ListView {
+            visible: root.has-libraries && !root.is-view-empty;
+            width: 100%;
+            height: 100%;
+            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+            content-y <=> root.list-scroll-y;
+
+            for row[row-idx] in root.gallery-rows: Rectangle {
+                property <bool> is-last: row-idx == root.gallery-rows.length - 1;
+                property <length> base-h: row.is-header ? 44px : ((row.row-h > 0.0 ? row.row-h * 1px : root.card-h) + 12px);
+                width: gallery-box.width - 14px;
+                height: self.base-h + (self.is-last ? (root.has-selection ? 78px : 16px) : 0px);
+                background: transparent;
+
+                if row.is-header: HorizontalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.base-h;
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    padding-top: 12px;
+                    spacing: 10px;
+                    alignment: start;
+
+                    Text {
+                        text: row.header-title;
+                        color: Theme.text-primary;
+                        font-size: Theme.font-lg;
+                        font-weight: 600;
+                        letter-spacing: -0.2px;
+                        vertical-alignment: center;
+                    }
+
+                    if row.header-count != "": VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 22px;
+                            border-radius: Theme.radius-pill;
+                            background: Theme.bg-section;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Text {
+                                    text: row.header-count;
+                                    font-family: Theme.font-mono;
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-2xs;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !row.is-header: HorizontalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.base-h;
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 10px;
+                    alignment: start;
+
+                    for tile in row.tiles: TileCard {
+                        tile: tile;
+                        card-w: tile.tile-w > 0.0 ? tile.tile-w * 1px : root.card-w;
+                        card-h: row.row-h > 0.0 ? row.row-h * 1px : root.card-h;
+                        selection-active: root.has-selection;
+                        is-focused: tile.kind == 3 && tile.media-index == root.focused-media-index;
+                        open-folder(p, n) => { root.open-folder(p, n); }
+                        click-media(idx, c, s) => { root.click-media(idx, c, s); }
+                        toggle-select-media(idx) => { root.toggle-select-media(idx); }
+                        toggle-favorite(p) => { root.toggle-favorite(p); }
+                        context-menu-media(idx, mx, my) => { root.context-menu-media(idx, mx, my); }
+                        context-menu-folder(p, n, mx, my) => { root.context-menu-folder(p, n, mx, my); }
+                    }
+                }
+            }
+        }
+
+        if root.has-libraries && !root.is-view-empty: DarkScrollBar {
+            x: parent.width - self.width - 2px;
+            y: 4px;
+            height: max(0px, parent.height - 8px);
+            content-height: gallery-list.content-height;
+            visible-height: gallery-list.visible-height;
+            content-y <=> root.list-scroll-y;
+        }
+
+        // Barra rápida de años en Línea de tiempo
+        if root.has-libraries && root.timeline-years.length > 1: Rectangle {
+            property <length> bottom-reserve: (root.has-selection && !root.viewer-open) ? 74px : 0px;
+            x: parent.width - self.width - 20px;
+            y: max(12px, (parent.height - self.bottom-reserve - self.height) / 2);
+            width: 54px;
+            height: min(years-col.preferred-height, max(80px, parent.height - self.bottom-reserve - 24px));
+            border-radius: Theme.radius-lg;
+            background: Theme.bg-hud-pill;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            clip: true;
+
+            accessible-role: list;
+            accessible-label: "Saltar a año";
+
+            Flickable {
+                width: 100%;
+                height: 100%;
+                content-width: 54px;
+                content-height: years-col.preferred-height;
+                interactive: true;
+
+                years-col := VerticalLayout {
+                    width: 54px;
+                    padding: 4px;
+                    spacing: 2px;
+                    alignment: start;
+
+                    for yr in root.timeline-years: Rectangle {
+                        width: 46px;
+                        height: 22px;
+                        border-radius: Theme.radius-sm;
+                        border-width: yr-fs.has-focus ? 1.5px : 0px;
+                        border-color: Theme.focus-ring;
+                        background: yr.active
+                            ? Theme.accent-soft-hover
+                            : (yr-ta.pressed ? Theme.control-pressed : (yr-ta.has-hover ? Theme.control-hover : transparent));
+                        animate background { duration: 100ms; easing: ease-out; }
+
+                        accessible-role: button;
+                        accessible-label: "Saltar a " + yr.year;
+                        accessible-checked: yr.active;
+                        accessible-action-default => { root.jump-timeline-row(yr.row-index, yr.y-offset); }
+
+                        yr-fs := FocusScope {
+                            width: 100%;
+                            height: 100%;
+
+                            key-pressed(event) => {
+                                if event.text == Key.Return || event.text == " " {
+                                    root.jump-timeline-row(yr.row-index, yr.y-offset);
+                                    return accept;
+                                }
+                                reject
+                            }
+
+                            yr-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.jump-timeline-row(yr.row-index, yr.y-offset); }
+                            }
+                        }
+
+                        Text {
+                            text: yr.year;
+                            font-family: Theme.font-mono;
+                            color: yr.active ? Theme.accent-hover : (yr-ta.has-hover ? Theme.text-bright : Theme.text-secondary);
+                            font-size: Theme.font-2xs;
+                            font-weight: yr.active ? 600 : 500;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cápsula flotante inferior de acciones en lote (selección múltiple)
+        if root.has-selection && !root.viewer-open: Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: parent.height - self.height - 16px;
+            width: min(self.preferred-width, max(240px, parent.width - 24px));
+            height: 48px;
+            clip: true;
+            border-radius: Theme.radius-pill;
+            background: Theme.bg-overlay;
+            border-width: 1px;
+            border-color: Theme.border-default;
+
+            accessible-role: groupbox;
+            accessible-label: "Acciones para " + root.selected-label;
+
+            TouchArea {
+                scroll-event(_) => { accept }
+            }
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 7px;
+                padding-bottom: 7px;
+                spacing: 6px;
+                alignment: center;
+
+                Rectangle {
+                    height: 28px;
+                    width: self.preferred-width;
+                    border-radius: Theme.radius-pill;
+                    background: Theme.accent-soft;
+                    border-width: 1px;
+                    border-color: Theme.accent-border.with-alpha(0.4);
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 5px;
+                        Text {
+                            text: root.selected-count;
+                            font-family: Theme.font-mono;
+                            color: Theme.accent-hover;
+                            font-size: Theme.font-sm;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.selected-count == 1 ? "seleccionado" : "seleccionados";
+                            color: Theme.accent-hover;
+                            font-size: Theme.font-sm;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                ToolbarButton {
+                    icon-path: Icons.heart;
+                    label: root.selected-all-fav
+                        ? (gallery-box.width < 660px ? "Quitar fav." : "Quitar de favoritos")
+                        : "Favoritos";
+                    tooltip: root.selected-all-fav ? "Quitar selección de favoritos" : "Añadir selección a favoritos";
+                    tooltip-above: true;
+                    active: root.selected-all-fav;
+                    clicked => { root.batch-toggle-favorite(); }
+                }
+
+                ToolbarButton {
+                    icon-path: Icons.arrow-right;
+                    label: gallery-box.width < 620px ? "" : "Mover a...";
+                    tooltip: "Mover selección a otra carpeta";
+                    tooltip-above: true;
+                    clicked => { root.batch-move(); }
+                }
+
+                ToolbarButton {
+                    icon-path: Icons.trash;
+                    label: gallery-box.width < 620px ? "" : "Papelera";
+                    tooltip: "Mover a la papelera (Supr)";
+                    tooltip-above: true;
+                    danger: true;
+                    clicked => { root.batch-trash(); }
+                }
+
+                ToolbarButton {
+                    icon-path: Icons.close;
+                    tooltip: "Limpiar selección (Esc)";
+                    tooltip-above: true;
+                    clicked => { root.clear-selection(); }
+                }
+            }
+        }
+
+        // Toast flotante de confirmación/error
+        if root.gallery-toast != "" && !root.viewer-open: Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: parent.height - self.height - (root.selected-count > 0 ? 78px : 18px);
+            width: min(parent.width - 48px, self.preferred-width);
+            height: 36px;
+            border-radius: Theme.radius-pill;
+            background: Theme.bg-hud-solid;
+            border-width: 1px;
+            border-color: Theme.border-default;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                alignment: center;
+
+                Text {
+                    text: root.gallery-toast;
+                    color: Theme.text-primary;
+                    font-size: Theme.font-sm;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    // Barra de estado inferior discreta
+    Rectangle {
+        height: 30px;
+        background: Theme.bg-canvas;
+
+        Rectangle {
+            x: 10px;
+            y: 0px;
+            width: max(0px, parent.width - 20px);
+            height: 1px;
+            background: Theme.border-subtle;
+        }
+
+        HorizontalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            padding-left: 18px;
+            padding-right: 16px;
+            spacing: 12px;
+            alignment: space-between;
+
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: root.is-syncing
+                    ? "Sincronizando biblioteca..."
+                    : (root.status-text != ""
+                        ? root.status-text
+                        : (root.selected-count > 0
+                            ? (root.selected-label + " · " + root.total-label + " en esta vista")
+                            : (root.total-files > 0
+                                ? root.total-label + " en esta vista"
+                                : "Listo")));
+                color: root.is-syncing ? Theme.accent-hover : Theme.text-muted;
+                font-size: Theme.font-xs;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-label: "Estado de la galería";
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+
+                if root.bg-task-text != "": Text {
+                    text: root.bg-task-text;
+                    color: Theme.accent-hover;
+                    font-size: Theme.font-xs;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: 3px;
+                    alignment: center;
+
+                    for preset in [
+                        { id: "compact", label: "S", tip: "Densidad compacta" },
+                        { id: "normal", label: "M", tip: "Densidad normal" },
+                        { id: "large", label: "L", tip: "Densidad grande" },
+                    ]: VerticalLayout {
+                        alignment: center;
+                        DensityChip {
+                            label: preset.label;
+                            tip: preset.tip;
+                            active: root.grid-preset == preset.id;
+                            clicked => { root.set-grid-preset(preset.id); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

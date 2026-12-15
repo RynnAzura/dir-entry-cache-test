@@ -1,0 +1,362 @@
+import { TileItem } from "../types.slint";
+import { Theme } from "../theme.slint";
+import { Icons } from "../icons.slint";
+import { SvgIcon } from "widgets.slint";
+
+export component TileCard inherits Rectangle {
+    in property <TileItem> tile;
+    in property <length> card-w;
+    in property <length> card-h;
+    in property <bool> selection-active: false;
+    in property <bool> is-focused: false;
+
+    property <bool> press-ctrl: false;
+    property <bool> press-shift: false;
+
+    callback open-folder(string, string);
+    callback click-media(int, bool, bool);
+    callback toggle-select-media(int);
+    callback toggle-favorite(string);
+    callback context-menu-media(int, float, float);
+    callback context-menu-folder(string, string, float, float);
+
+    width: card-w;
+    height: card-h;
+    background: transparent;
+
+    // Tarjeta de carpeta
+    if tile.kind == 2: Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: Theme.radius-lg;
+        background: Theme.bg-card;
+
+        accessible-role: button;
+        accessible-label: "Carpeta " + tile.title;
+        accessible-action-default => { root.open-folder(tile.path, tile.title); }
+
+        // Contenedor estático con clip redondeado + fade-in suave al cargar portada
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: Theme.radius-lg;
+            clip: true;
+
+            Image {
+                width: 100%;
+                height: 100%;
+                source: tile.thumb;
+                image-fit: cover;
+                opacity: tile.has-thumb ? 1.0 : 0.0;
+                visible: tile.has-thumb || self.opacity > 0.01;
+                animate opacity { duration: 130ms; easing: ease-out; }
+            }
+        }
+
+        if !tile.has-thumb: VerticalLayout {
+            alignment: center;
+            padding-bottom: 18px;
+            HorizontalLayout {
+                alignment: center;
+                SvgIcon {
+                    width: 34px;
+                    height: 34px;
+                    commands: Icons.folder;
+                    icon-color: Theme.icon-folder-muted;
+                }
+            }
+        }
+
+        Rectangle {
+            y: parent.height - 48px;
+            width: parent.width;
+            height: 48px;
+            border-bottom-left-radius: Theme.radius-lg;
+            border-bottom-right-radius: Theme.radius-lg;
+            background: @linear-gradient(180deg, Theme.bg-gradient-start 0%, Theme.bg-gradient-mid 58%, Theme.bg-gradient-end 100%);
+
+            HorizontalLayout {
+                padding-left: 11px;
+                padding-right: 11px;
+                padding-top: 16px;
+                alignment: center;
+
+                Text {
+                    text: tile.title;
+                    color: Theme.text-bright;
+                    font-size: Theme.font-sm;
+                    font-weight: 600;
+                    letter-spacing: -0.1px;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    overflow: elide;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Borde y brillo de hover fuera de la capa con clip
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: Theme.radius-lg;
+            background: folder-ta.pressed
+                ? Theme.bg-selection-tint
+                : (folder-ta.has-hover ? #ffffff0a : transparent);
+            border-width: folder-ta.pressed ? 1.5px : 1px;
+            border-color: folder-ta.pressed
+                ? Theme.accent
+                : (folder-ta.has-hover ? Theme.border-strong : Theme.border-subtle);
+            animate background { duration: 120ms; easing: ease-out; }
+            animate border-color { duration: 120ms; easing: ease-out; }
+        }
+
+        folder-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.open-folder(tile.path, tile.title); }
+            pointer-event(ev) => {
+                if ev.button == PointerEventButton.right && ev.kind == PointerEventKind.down {
+                    root.context-menu-folder(
+                        tile.path,
+                        tile.title,
+                        (self.absolute-position.x + self.mouse-x) / 1px,
+                        (self.absolute-position.y + self.mouse-y) / 1px,
+                    );
+                }
+            }
+        }
+    }
+
+    // Tarjeta multimedia (2A: limpieza editorial sin marcos pesados)
+    if tile.kind == 3: media-card := Rectangle {
+        property <bool> card-hovered: media-ta.has-hover || sel-ta.has-hover || fav-ta.has-hover;
+        property <bool> checkbox-shown: tile.is-selected || root.selection-active || card-hovered;
+
+        width: 100%;
+        height: 100%;
+        border-radius: 10px;
+        background: Theme.bg-card;
+
+        accessible-role: list-item;
+        accessible-label: tile.title != "" ? tile.title : (tile.is-video ? "Video" : "Imagen");
+        accessible-action-default => { root.click-media(tile.media-index, false, false); }
+
+        // Placeholder minimalista mientras llega la miniatura
+        if !tile.has-thumb && !tile.thumb-failed: VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                SvgIcon {
+                    width: 22px;
+                    height: 22px;
+                    commands: tile.is-video ? Icons.video : Icons.image;
+                    icon-color: Theme.icon-placeholder;
+                }
+            }
+        }
+
+        if !tile.has-thumb && tile.thumb-failed: VerticalLayout {
+            alignment: center;
+            padding: 12px;
+            spacing: 6px;
+
+            HorizontalLayout {
+                alignment: center;
+                SvgIcon {
+                    width: 24px;
+                    height: 24px;
+                    commands: Icons.warning;
+                    icon-color: Theme.text-muted;
+                }
+            }
+
+            Text {
+                text: tile.title != "" ? tile.title : "Sin vista previa";
+                color: Theme.text-secondary;
+                font-size: Theme.font-xs;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        // Contenedor estático con clip redondeado + fade-in de 130 ms
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: 10px;
+            clip: true;
+
+            Image {
+                width: 100%;
+                height: 100%;
+                source: tile.thumb;
+                image-fit: cover;
+                opacity: tile.has-thumb ? 1.0 : 0.0;
+                visible: tile.has-thumb || self.opacity > 0.01;
+                animate opacity { duration: 130ms; easing: ease-out; }
+            }
+        }
+
+        // Brillo sutil en hover / tinte en selección + borde interior limpio fuera del clip
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: 10px;
+            background: tile.is-selected
+                ? Theme.bg-selection-tint
+                : (card-hovered ? #ffffff0a : transparent);
+            border-width: root.is-focused ? 2px : (tile.is-selected ? 2px : 1px);
+            border-color: root.is-focused
+                ? Theme.focus-ring
+                : (tile.is-selected
+                    ? Theme.accent
+                    : (card-hovered ? Theme.border-strong : transparent));
+            animate background { duration: 120ms; easing: ease-out; }
+            animate border-color { duration: 120ms; easing: ease-out; }
+        }
+
+        media-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.click-media(tile.media-index, root.press-ctrl, root.press-shift);
+            }
+            pointer-event(ev) => {
+                if ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down {
+                    root.press-ctrl = ev.modifiers.control;
+                    root.press-shift = ev.modifiers.shift;
+                } else if ev.button == PointerEventButton.right && ev.kind == PointerEventKind.down {
+                    root.context-menu-media(
+                        tile.media-index,
+                        (self.absolute-position.x + self.mouse-x) / 1px,
+                        (self.absolute-position.y + self.mouse-y) / 1px,
+                    );
+                }
+            }
+        }
+
+        // Checkbox de selección (arriba izquierda, aparición suave)
+        Rectangle {
+            x: 8px;
+            y: 8px;
+            width: 22px;
+            height: 22px;
+            border-radius: Theme.radius-pill;
+            opacity: media-card.checkbox-shown ? 1.0 : 0.0;
+            visible: media-card.checkbox-shown || self.opacity > 0.01;
+            animate opacity { duration: 110ms; easing: ease-out; }
+            background: tile.is-selected
+                ? Theme.accent
+                : (sel-ta.has-hover ? Theme.bg-scrim-hover : Theme.bg-scrim-light);
+            border-width: tile.is-selected ? 0px : 1.5px;
+            border-color: Theme.border-light-strong;
+
+            accessible-role: checkbox;
+            accessible-label: "Seleccionar " + tile.title;
+            accessible-checked: tile.is-selected;
+            accessible-action-default => { root.toggle-select-media(tile.media-index); }
+
+            sel-ta := TouchArea {
+                enabled: media-card.checkbox-shown;
+                mouse-cursor: pointer;
+                clicked => { root.toggle-select-media(tile.media-index); }
+            }
+
+            if tile.is-selected: HorizontalLayout {
+                alignment: center;
+                VerticalLayout {
+                    alignment: center;
+                    SvgIcon {
+                        width: 12px;
+                        height: 12px;
+                        commands: Icons.check;
+                        icon-color: Theme.text-on-accent;
+                        stroke-width: 2.6px;
+                    }
+                }
+            }
+        }
+
+        // Badge discreto (duración de video en Geist Mono, GIF o RAW)
+        if tile.badge != "" && root.card-w >= 72px && (root.card-w >= 96px || !media-card.checkbox-shown): Rectangle {
+            x: max(4px, parent.width - self.width - 8px);
+            y: 8px;
+            width: min(self.preferred-width, max(24px, parent.width - 12px));
+            height: 22px;
+            clip: true;
+            border-radius: Theme.radius-pill;
+            background: tile.badge == "RAW" ? Theme.bg-raw-badge : Theme.bg-badge-dark;
+            border-width: tile.badge == "RAW" ? 0px : 1px;
+            border-color: #ffffff1a;
+
+            HorizontalLayout {
+                padding-left: 7px;
+                padding-right: 7px;
+                spacing: 4px;
+                alignment: center;
+
+                if tile.is-video: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 5px;
+                        height: 5px;
+                        border-radius: 2.5px;
+                        background: Theme.accent-hover;
+                    }
+                }
+
+                Text {
+                    text: tile.badge;
+                    font-family: Theme.font-mono;
+                    color: tile.badge == "RAW" ? Theme.text-on-accent : Theme.text-bright;
+                    font-size: Theme.font-2xs;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // Botón de favorito (abajo derecha, discreto)
+        Rectangle {
+            x: parent.width - 34px;
+            y: parent.height - 34px;
+            width: 26px;
+            height: 26px;
+            border-radius: Theme.radius-pill;
+            opacity: (tile.is-favorite || media-card.card-hovered) ? 1.0 : 0.0;
+            visible: tile.is-favorite || media-card.card-hovered || self.opacity > 0.01;
+            animate opacity { duration: 110ms; easing: ease-out; }
+            background: fav-ta.has-hover ? Theme.bg-scrim-hover : Theme.bg-scrim;
+            border-width: 1px;
+            border-color: #ffffff14;
+
+            accessible-role: button;
+            accessible-label: tile.is-favorite ? "Quitar de favoritos" : "Añadir a favoritos";
+            accessible-checked: tile.is-favorite;
+            accessible-action-default => { root.toggle-favorite(tile.path); }
+
+            fav-ta := TouchArea {
+                enabled: tile.is-favorite || media-card.card-hovered;
+                mouse-cursor: pointer;
+                clicked => { root.toggle-favorite(tile.path); }
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                VerticalLayout {
+                    alignment: center;
+                    SvgIcon {
+                        width: 13px;
+                        height: 13px;
+                        commands: Icons.heart;
+                        icon-color: tile.is-favorite ? Theme.favorite : Theme.text-bright;
+                        icon-fill: tile.is-favorite ? Theme.favorite : transparent;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,261 @@
+// Barra lateral flotante (4A): marca, vistas de galería, bibliotecas vigiladas, ajustes y versión real.
+import { Theme } from "../theme.slint";
+import { Icons } from "../icons.slint";
+import { SidebarLib } from "../types.slint";
+import { DarkScrollBar, NavItem, SvgIcon, ViewerToolBtn } from "../components/widgets.slint";
+
+component SectionLabel inherits Text {
+    color: Theme.text-muted;
+    font-size: Theme.font-2xs;
+    font-weight: 600;
+    letter-spacing: 0.9px;
+    vertical-alignment: center;
+}
+
+export component Sidebar inherits Rectangle {
+    in property <string> active-view;
+    in property <[SidebarLib]> libraries;
+    in property <bool> settings-open;
+    in property <string> app-version;
+
+    callback select-view(string, string);
+    callback add-folder();
+    callback open-settings();
+    callback context-menu-folder(string, string, float, float);
+
+    width: 256px;
+    background: Theme.bg-canvas;
+
+    accessible-role: groupbox;
+    accessible-label: "Barra lateral de navegación";
+
+    // Panel flotante con aire sobre el lienzo base
+    Rectangle {
+        x: 10px;
+        y: 10px;
+        width: max(0px, parent.width - 10px);
+        height: max(0px, parent.height - 20px);
+        background: Theme.bg-panel;
+        border-radius: Theme.radius-lg;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        clip: true;
+
+        VerticalLayout {
+            padding: 0px;
+            spacing: 0px;
+
+            // Cabecera de marca
+            Rectangle {
+                height: 56px;
+
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 10px;
+                    alignment: start;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 30px;
+                            height: 30px;
+                            border-radius: Theme.radius-sm;
+                            background: Theme.accent-soft;
+                            border-width: 1px;
+                            border-color: Theme.accent-border.with-alpha(0.35);
+
+                            SvgIcon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                width: 16px;
+                                height: 16px;
+                                commands: Icons.brand-gallery;
+                                icon-color: Theme.accent-hover;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "AzuraMedia";
+                        color: Theme.text-primary;
+                        font-size: Theme.font-lg;
+                        font-weight: 700;
+                        letter-spacing: -0.2px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    x: 12px;
+                    y: parent.height - 1px;
+                    width: max(0px, parent.width - 24px);
+                    height: 1px;
+                    background: Theme.border-subtle;
+                }
+            }
+
+            // Navegación principal y bibliotecas
+            Rectangle {
+                vertical-stretch: 1;
+                background: transparent;
+                clip: true;
+
+                sidebar-fl := Flickable {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    interactive: false;
+                    content-width: parent.width;
+                    content-height: sidebar-content.preferred-height;
+
+                    sidebar-content := VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: sidebar-fl.width;
+                        padding-left: 10px;
+                        padding-top: 12px;
+                        padding-bottom: 12px;
+                        padding-right: 15px;
+                        spacing: 3px;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            height: 24px;
+                            padding-left: 10px;
+                            SectionLabel {
+                                text: "GALERÍA";
+                            }
+                        }
+
+                        for item in [
+                            { id: "folders", label: "Carpetas y Álbumes", icon: Icons.folder },
+                            { id: "timeline", label: "Línea de tiempo", icon: Icons.calendar },
+                            { id: "all", label: "Todo", icon: Icons.grid-uniform },
+                            { id: "recent", label: "Recientes", icon: Icons.clock },
+                            { id: "favs", label: "Favoritos", icon: Icons.heart },
+                            { id: "image", label: "Imágenes", icon: Icons.image },
+                            { id: "video", label: "Videos", icon: Icons.video },
+                            { id: "gif", label: "GIFs", icon: Icons.gif },
+                        ]: NavItem {
+                            icon-path: item.icon;
+                            label: item.label;
+                            active: root.active-view == item.id;
+                            clicked => { root.select-view(item.id, item.label); }
+                        }
+
+                        Rectangle { height: 14px; }
+
+                        HorizontalLayout {
+                            height: 26px;
+                            padding-left: 10px;
+                            padding-right: 2px;
+                            alignment: space-between;
+
+                            SectionLabel {
+                                text: "BIBLIOTECAS";
+                            }
+
+                            ViewerToolBtn {
+                                height: 24px;
+                                min-width: 24px;
+                                icon-path: Icons.plus;
+                                tooltip: "Añadir carpeta a bibliotecas";
+                                clicked => { root.add-folder(); }
+                            }
+                        }
+
+                        if root.libraries.length == 0: HorizontalLayout {
+                            height: 28px;
+                            padding-left: 10px;
+                            Text {
+                                text: "Sin carpetas aún";
+                                color: Theme.text-muted;
+                                font-size: Theme.font-sm;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        for lib in root.libraries: NavItem {
+                            icon-path: Icons.folder;
+                            label: lib.name;
+                            active: root.active-view == "lib:" + lib.id;
+                            clicked => { root.select-view("lib:" + lib.id, lib.name); }
+                            right-clicked(mx, my) => {
+                                root.context-menu-folder("lib:" + lib.id, lib.name, mx, my);
+                            }
+                        }
+                    }
+                }
+
+                sidebar-sb := DarkScrollBar {
+                    x: parent.width - self.width - 1px;
+                    y: 4px;
+                    height: max(0px, parent.height - 8px);
+                    content-height: sidebar-fl.content-height;
+                    visible-height: sidebar-fl.height;
+                    content-y <=> sidebar-fl.content-y;
+                }
+            }
+
+            // Pie: Ajustes y versión en Geist Mono
+            Rectangle {
+                height: 86px;
+
+                Rectangle {
+                    x: 12px;
+                    y: 0px;
+                    width: max(0px, parent.width - 24px);
+                    height: 1px;
+                    background: Theme.border-subtle;
+                }
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+
+                    NavItem {
+                        icon-path: Icons.settings;
+                        label: "Ajustes";
+                        active: root.settings-open;
+                        clicked => { root.open-settings(); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 8px;
+                        alignment: space-between;
+
+                        Text {
+                            text: "AzuraMedia Native";
+                            color: Theme.text-muted;
+                            font-size: Theme.font-xs;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            background: #ffffff0a;
+                            border-radius: 4px;
+                            height: 20px;
+                            width: version-text.preferred-width + 12px;
+
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: "Versión " + root.app-version;
+
+                            version-text := Text {
+                                text: "v" + root.app-version;
+                                font-family: Theme.font-mono;
+                                color: Theme.text-muted;
+                                font-size: Theme.font-2xs;
+                                font-weight: 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

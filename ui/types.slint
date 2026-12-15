@@ -1,0 +1,82 @@
+export struct SidebarLib {
+    id: int,
+    name: string,
+    path: string,
+}
+
+export struct BreadcrumbSegment {
+    label: string,
+    path: string,
+    clickable: bool,
+}
+
+export struct TrackOption {
+    id: int,
+    label: string,
+    active: bool,
+}
+
+export struct TileItem {
+    // 0 = vacio, 2 = carpeta, 3 = archivo multimedia
+    kind: int,
+    media-index: int,
+    title: string,
+    path: string,
+    badge: string,
+    is-video: bool,
+    is-favorite: bool,
+    is-selected: bool,
+    has-thumb: bool,
+    thumb-failed: bool,
+    thumb: image,
+    tile-w: float,
+}
+
+export struct GalleryRow {
+    is-header: bool,
+    header-title: string,
+    header-count: string,
+    row-h: float,
+    tiles: [TileItem],
+}
+
+export struct TimelineYearJump {
+    year: string,
+    y-offset: float,
+    row-index: int,
+    active: bool,
+}
+
+export struct CoverCandidate {
+    path: string,
+    has-thumb: bool,
+    thumb: image,
+}
+
+export struct FilmstripItem {
+    media-index: int,
+    title: string,
+    active: bool,
+    is-video: bool,
+    is-gif: bool,
+    has-thumb: bool,
+    thumb: image,
+}
+
+export struct ViewerMeta {
+    name: string,
+    path: string,
+    size-text: string,
+    format-label: string,
+    mime-type: string,
+    resolution: string,
+    duration: string,
+    codec: string,
+    audio-codec: string,
+    fps-text: string,
+    date-label: string,
+    date-value: string,
+    camera: string,
+    lens: string,
+    exposure: string,
+}
