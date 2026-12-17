@@ -25,10 +25,8 @@ const L15_SHARD_COUNT: usize = 16;
 const L15_MAX_ITEM_BYTES: usize = 2 * 1024 * 1024;
 const L2_FAST_WORKERS: usize = 4;
 const L2_FAST_MAX_QUEUE: usize = 512;
-const L3_IMAGE_MAX_QUEUE: usize = 96;
-const L3_SLOW_WORKERS: usize = 2;
+const L3_IMAGE_MAX_QUEUE: usize = 128;
 const L3_SLOW_MAX_QUEUE: usize = 48;
-const JPG_ENCODER_WORKERS: usize = 2;
 const JPG_ENCODER_QUEUE_CAPACITY: usize = 128;
 
 /// Baja la prioridad del hilo actual para tareas de fondo (codificación JPEG y escritor SQLite)
@@ -265,7 +263,7 @@ impl Drop for InFlightGuard {
 }
 
 /// Guardia RAII para contabilizar miniaturas Visibles (P0) en vuelo sin fugas ni desincronización.
-/// Al bajar el contador a 0 despierta automáticamente a los workers de Overscan (P1).
+/// Al bajar el contador a 0 despierta automáticamente a los workers de Overscan (P1) de su carril.
 struct VisibleWorkGuard {
     counter: Arc<AtomicUsize>,
     on_zero: Arc<dyn Fn() + Send + Sync>,
@@ -312,9 +310,9 @@ struct ClaimedThumb {
     priority: ThumbPriority,
     cancel: Option<ThumbCancelToken>,
     allow_cold_decode: bool,
-    guard: InFlightGuard,
+    guard: Option<InFlightGuard>,
     _visible_guard: Option<VisibleWorkGuard>,
-    responder: ThumbResponder,
+    responder: Option<ThumbResponder>,
 }
 
 impl ClaimedThumb {
@@ -338,32 +336,68 @@ impl ClaimedThumb {
     }
 
     fn finish_ok(mut self, thumb: DecodedThumb) {
-        self.guard.set_state(InFlightState::Ok(thumb.clone()));
-        drop(self.guard);
-        drop(self._visible_guard);
-        self.responder.respond(self.key, Ok(thumb));
+        if let Some(mut guard) = self.guard.take() {
+            guard.set_state(InFlightState::Ok(thumb.clone()));
+            drop(guard);
+        }
+        drop(self._visible_guard.take());
+        if let Some(responder) = self.responder.take() {
+            responder.respond(self.key, Ok(thumb));
+        }
     }
 
     fn finish_stale(mut self) {
-        self.guard.set_state(InFlightState::Stale);
-        drop(self.guard);
-        drop(self._visible_guard);
-        self.responder.respond(self.key, Err("stale".to_string()));
+        if let Some(mut guard) = self.guard.take() {
+            guard.set_state(InFlightState::Stale);
+            drop(guard);
+        }
+        drop(self._visible_guard.take());
+        if let Some(responder) = self.responder.take() {
+            responder.respond(self.key, Err("stale".to_string()));
+        }
     }
 
     fn finish_cache_miss(mut self) {
-        self.guard.set_state(InFlightState::CacheMiss);
-        drop(self.guard);
-        drop(self._visible_guard);
-        self.responder
-            .respond(self.key, Err("cache_miss".to_string()));
+        if let Some(mut guard) = self.guard.take() {
+            guard.set_state(InFlightState::CacheMiss);
+            drop(guard);
+        }
+        drop(self._visible_guard.take());
+        if let Some(responder) = self.responder.take() {
+            responder.respond(self.key, Err("cache_miss".to_string()));
+        }
     }
 
     fn finish_err(mut self, err: String) {
-        self.guard.set_state(InFlightState::Err);
-        drop(self.guard);
-        drop(self._visible_guard);
-        self.responder.respond(self.key, Err(err));
+        if let Some(mut guard) = self.guard.take() {
+            guard.set_state(InFlightState::Err);
+            drop(guard);
+        }
+        drop(self._visible_guard.take());
+        if let Some(responder) = self.responder.take() {
+            responder.respond(self.key, Err(err));
+        }
+    }
+}
+
+impl Drop for ClaimedThumb {
+    fn drop(&mut self) {
+        let Some(responder) = self.responder.take() else {
+            return;
+        };
+        let (state, err) = if std::thread::panicking() {
+            eprintln!(
+                "[thumb-panic] worker unwound while processing {} ({})",
+                self.path, self.media_type
+            );
+            (InFlightState::Err, "Miniatura no disponible".to_string())
+        } else {
+            (InFlightState::Stale, "stale".to_string())
+        };
+        if let Some(guard) = self.guard.as_mut() {
+            guard.set_state(state);
+        }
+        responder.respond(self.key, Err(err));
     }
 }
 
@@ -373,15 +407,23 @@ enum L2Job {
     },
     DecodeBytes {
         item: ClaimedThumb,
-        bytes: Arc<[u8]>,
+        bytes: Arc<Vec<u8>>,
         needs_touch: bool,
     },
+}
+
+enum EncodePayload {
+    Raw {
+        thumb: DecodedThumb,
+        is_opaque: bool,
+    },
+    Preencoded(Arc<Vec<u8>>),
 }
 
 struct EncodeItem {
     epoch: u64,
     key: u128,
-    thumb: DecodedThumb,
+    payload: EncodePayload,
     cancel: Option<ThumbCancelToken>,
 }
 
@@ -425,7 +467,7 @@ impl EncodeQueue {
         epoch_ref: &AtomicU64,
         epoch: u64,
         key: u128,
-        thumb: DecodedThumb,
+        payload: EncodePayload,
         cancel: Option<ThumbCancelToken>,
         has_p0_waiting: impl Fn() -> bool,
     ) {
@@ -455,10 +497,7 @@ impl EncodeQueue {
                 }
                 break;
             }
-            let Ok((g, _)) = self
-                .not_full
-                .wait_timeout(guard, Duration::from_millis(15))
-            else {
+            let Ok((g, _)) = self.not_full.wait_timeout(guard, Duration::from_millis(15)) else {
                 return;
             };
             guard = g;
@@ -470,14 +509,14 @@ impl EncodeQueue {
             guard.items.push_back(EncodeItem {
                 epoch,
                 key,
-                thumb,
+                payload,
                 cancel,
             });
             self.not_empty.notify_one();
         }
     }
 
-    fn pop_blocking(&self) -> Option<(u64, u128, DecodedThumb)> {
+    fn pop_blocking(&self) -> Option<(u64, u128, EncodePayload)> {
         let Ok(mut guard) = self.state.lock() else {
             return None;
         };
@@ -485,7 +524,7 @@ impl EncodeQueue {
             if let Some(item) = guard.items.pop_front() {
                 guard.queued_keys.remove(&item.key);
                 self.not_full.notify_one();
-                return Some((item.epoch, item.key, item.thumb));
+                return Some((item.epoch, item.key, item.payload));
             }
             if guard.shutting_down {
                 return None;
@@ -520,8 +559,24 @@ struct EngineShared {
     disk_cache: Arc<DiskThumbCache>,
     compressed_cache: Arc<ShardedCompressedCache>,
     cache_epoch: Arc<AtomicU64>,
+    cache_write_lock: Arc<Mutex<()>>,
     encode_queue: Arc<EncodeQueue>,
     has_l3_p0_waiting: OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+fn with_current_cache_epoch<T>(
+    write_lock: &Mutex<()>,
+    cache_epoch: &AtomicU64,
+    expected_epoch: u64,
+    write: impl FnOnce() -> T,
+) -> Option<T> {
+    let _guard = write_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache_epoch.load(Ordering::Acquire) != expected_epoch {
+        return None;
+    }
+    Some(write())
 }
 
 impl EngineShared {
@@ -530,19 +585,33 @@ impl EngineShared {
         epoch: u64,
         key: u128,
         thumb: DecodedThumb,
+        is_opaque: bool,
         cancel: Option<ThumbCancelToken>,
     ) {
         self.encode_queue.push_with_p0_yield(
             &self.cache_epoch,
             epoch,
             key,
-            thumb,
+            EncodePayload::Raw { thumb, is_opaque },
             cancel,
-            || {
-                self.has_l3_p0_waiting
-                    .get()
-                    .is_some_and(|f| f())
-            },
+            || self.has_l3_p0_waiting.get().is_some_and(|f| f()),
+        );
+    }
+
+    fn enqueue_disk_preencoded(
+        &self,
+        epoch: u64,
+        key: u128,
+        blob: Arc<Vec<u8>>,
+        cancel: Option<ThumbCancelToken>,
+    ) {
+        self.encode_queue.push_with_p0_yield(
+            &self.cache_epoch,
+            epoch,
+            key,
+            EncodePayload::Preencoded(blob),
+            cancel,
+            || self.has_l3_p0_waiting.get().is_some_and(|f| f()),
         );
     }
 }
@@ -604,6 +673,68 @@ fn process_l2_decode_hit(
     }
 }
 
+fn fanout_l2_hits(
+    shared: &Arc<EngineShared>,
+    l3_image_pool: &Arc<PriorityWorkerPool<ClaimedThumb>>,
+    l3_slow_pool: &Arc<PriorityWorkerPool<ClaimedThumb>>,
+    pool_ref: Option<&Arc<PriorityWorkerPool<L2Job>>>,
+    hits: Vec<(ClaimedThumb, Arc<Vec<u8>>, bool)>,
+    decode_first_inline: bool,
+) {
+    if hits.is_empty() {
+        return;
+    }
+    let mut iter = hits.into_iter();
+    let first_hit = if decode_first_inline {
+        iter.next()
+    } else {
+        None
+    };
+
+    if let Some(pool) = pool_ref {
+        let batch: Vec<_> = iter
+            .map(|(item, bytes, needs_touch)| {
+                let prio = item.effective_priority();
+                let cancel = item.cancel.clone();
+                (
+                    prio,
+                    cancel,
+                    L2Job::DecodeBytes {
+                        item,
+                        bytes,
+                        needs_touch,
+                    },
+                )
+            })
+            .collect();
+        if !batch.is_empty() {
+            pool.submit_batch(batch);
+        }
+    } else {
+        for (item, bytes, needs_touch) in iter {
+            process_l2_decode_hit(
+                shared,
+                l3_image_pool,
+                l3_slow_pool,
+                item,
+                &bytes,
+                needs_touch,
+            );
+        }
+    }
+
+    if let Some((item, bytes, needs_touch)) = first_hit {
+        process_l2_decode_hit(
+            shared,
+            l3_image_pool,
+            l3_slow_pool,
+            item,
+            &bytes,
+            needs_touch,
+        );
+    }
+}
+
 fn process_l3_job(shared: &Arc<EngineShared>, item: ClaimedThumb) {
     if item.is_cancelled() {
         item.finish_stale();
@@ -617,7 +748,7 @@ fn process_l3_job(shared: &Arc<EngineShared>, item: ClaimedThumb) {
         item.target_size,
         item.cancel.as_ref(),
     ) {
-        Ok(thumb) => {
+        Ok(generated) => {
             let key = item.key;
             let cancel_for_enc = item.cancel.clone();
             let same_epoch = shared.cache_epoch.load(Ordering::Acquire) == epoch_now;
@@ -625,14 +756,37 @@ fn process_l3_job(shared: &Arc<EngineShared>, item: ClaimedThumb) {
             if item.is_cancelled() {
                 item.finish_stale();
             } else {
-                item.finish_ok(thumb.clone());
+                item.finish_ok(generated.thumb.clone());
             }
             if same_epoch {
-                shared.enqueue_disk_encode(epoch_now, key, thumb, cancel_for_enc);
+                if let Some(jpg_bytes) = generated.preencoded_jpeg {
+                    let blob = Arc::new(jpg_bytes);
+                    let inserted = with_current_cache_epoch(
+                        &shared.cache_write_lock,
+                        &shared.cache_epoch,
+                        epoch_now,
+                        || shared.compressed_cache.insert(key, blob.clone()),
+                    )
+                    .is_some();
+                    if inserted {
+                        shared.enqueue_disk_preencoded(epoch_now, key, blob, cancel_for_enc);
+                    }
+                } else {
+                    shared.enqueue_disk_encode(
+                        epoch_now,
+                        key,
+                        generated.thumb,
+                        generated.is_opaque,
+                        cancel_for_enc,
+                    );
+                }
             }
         }
         Err(e) if e == "stale" => item.finish_stale(),
-        Err(e) => item.finish_err(e),
+        Err(e) => {
+            eprintln!("[thumb-err] {} ({}) -> {e}", item.path, item.media_type);
+            item.finish_err(e);
+        }
     }
 }
 
@@ -640,7 +794,10 @@ pub struct ThumbEngine {
     thumbs_dir: PathBuf,
     shared: Arc<EngineShared>,
     in_flight: Arc<Mutex<HashMap<u128, InFlightEntry>>>,
-    pending_visible: Arc<AtomicUsize>,
+    pending_visible_fast: Arc<AtomicUsize>,
+    pending_visible_slow: Arc<AtomicUsize>,
+    wake_fast_pools: Arc<dyn Fn() + Send + Sync>,
+    wake_slow_pool: Arc<dyn Fn() + Send + Sync>,
     wake_all_pools: Arc<dyn Fn() + Send + Sync>,
     l2_fast_pool: Arc<PriorityWorkerPool<L2Job>>,
     l3_image_pool: Arc<PriorityWorkerPool<ClaimedThumb>>,
@@ -656,36 +813,62 @@ impl ThumbEngine {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let l3_image_workers = (cores / 2).clamp(2, 6);
-        let disk_cache = Arc::new(DiskThumbCache::open(&thumbs_dir, DEFAULT_CACHE_LIMIT_BYTES)?);
+        let l3_image_workers = (cores * 3 / 4).clamp(2, 12);
+        let l3_slow_workers = (cores / 4).clamp(2, 4);
+        let jpg_encoder_workers = (cores / 4).clamp(2, 4);
+
+        let disk_cache = Arc::new(DiskThumbCache::open(
+            &thumbs_dir,
+            DEFAULT_CACHE_LIMIT_BYTES,
+        )?);
         let compressed_cache = Arc::new(ShardedCompressedCache::new(
             L15_SHARD_COUNT,
             L15_COMPRESSED_RAM_LIMIT_BYTES,
             L15_MAX_ITEM_BYTES,
         ));
         let cache_epoch = Arc::new(AtomicU64::new(0));
+        let cache_write_lock = Arc::new(Mutex::new(()));
 
         let encode_queue = Arc::new(EncodeQueue::new(JPG_ENCODER_QUEUE_CAPACITY));
-        let mut encode_handles = Vec::with_capacity(JPG_ENCODER_WORKERS);
-        for idx in 0..JPG_ENCODER_WORKERS {
+        let mut encode_handles = Vec::with_capacity(jpg_encoder_workers);
+        for idx in 0..jpg_encoder_workers {
             let q_enc = encode_queue.clone();
             let l15_enc = compressed_cache.clone();
             let disk_enc = disk_cache.clone();
             let epoch_enc = cache_epoch.clone();
+            let cache_write_lock_enc = cache_write_lock.clone();
             if let Ok(handle) = std::thread::Builder::new()
                 .name(format!("azura-thumb-jpg-enc-{idx}"))
                 .spawn(move || {
                     lower_current_thread_priority();
-                    while let Some((epoch, key, thumb)) = q_enc.pop_blocking() {
+                    while let Some((epoch, key, payload)) = q_enc.pop_blocking() {
                         if epoch_enc.load(Ordering::Acquire) != epoch {
                             continue;
                         }
-                        if let Some(jpg_bytes) = encode_rgba_to_jpg_sync(&thumb)
-                            && epoch_enc.load(Ordering::Acquire) == epoch
-                        {
-                            let blob: Arc<[u8]> = Arc::from(jpg_bytes);
-                            l15_enc.insert(key, blob.clone());
-                            disk_enc.put_blocking(key, blob);
+                        match payload {
+                            EncodePayload::Raw { thumb, is_opaque } => {
+                                if let Some(jpg_bytes) = encode_rgba_to_jpg_sync(&thumb, is_opaque)
+                                {
+                                    let blob = Arc::new(jpg_bytes);
+                                    let _ = with_current_cache_epoch(
+                                        &cache_write_lock_enc,
+                                        &epoch_enc,
+                                        epoch,
+                                        || {
+                                            l15_enc.insert(key, blob.clone());
+                                            disk_enc.put_blocking(key, blob);
+                                        },
+                                    );
+                                }
+                            }
+                            EncodePayload::Preencoded(blob) => {
+                                let _ = with_current_cache_epoch(
+                                    &cache_write_lock_enc,
+                                    &epoch_enc,
+                                    epoch,
+                                    || disk_enc.put_blocking(key, blob),
+                                );
+                            }
                         }
                     }
                 })
@@ -698,11 +881,13 @@ impl ThumbEngine {
             disk_cache,
             compressed_cache,
             cache_epoch,
+            cache_write_lock,
             encode_queue,
             has_l3_p0_waiting: OnceLock::new(),
         });
 
-        let pending_visible = Arc::new(AtomicUsize::new(0));
+        let pending_visible_fast = Arc::new(AtomicUsize::new(0));
+        let pending_visible_slow = Arc::new(AtomicUsize::new(0));
 
         // Carril 2: Imágenes nativas en Rust (JPEG/PNG/WebP/GIF/BMP/TIFF/ICO/SVG/RAW)
         let shared_img = shared.clone();
@@ -710,7 +895,7 @@ impl ThumbEngine {
             "azura-thumb-img",
             l3_image_workers,
             L3_IMAGE_MAX_QUEUE,
-            pending_visible.clone(),
+            pending_visible_fast.clone(),
             move |item: ClaimedThumb| process_l3_job(&shared_img, item),
             |item: ClaimedThumb| item.finish_stale(),
         );
@@ -719,9 +904,9 @@ impl ThumbEngine {
         let shared_slow = shared.clone();
         let l3_slow_pool = PriorityWorkerPool::new(
             "azura-thumb-slow",
-            L3_SLOW_WORKERS,
+            l3_slow_workers,
             L3_SLOW_MAX_QUEUE,
-            pending_visible.clone(),
+            pending_visible_slow.clone(),
             move |item: ClaimedThumb| process_l3_job(&shared_slow, item),
             |item: ClaimedThumb| item.finish_stale(),
         );
@@ -746,10 +931,10 @@ impl ThumbEngine {
             "azura-thumb-l2",
             L2_FAST_WORKERS,
             L2_FAST_MAX_QUEUE,
-            pending_visible.clone(),
+            pending_visible_fast.clone(),
             move |job: L2Job| match job {
                 L2Job::BatchProbe { items } => {
-                    let mut hits: Vec<(ClaimedThumb, Arc<[u8]>, bool)> =
+                    let mut l15_hits: Vec<(ClaimedThumb, Arc<Vec<u8>>, bool)> =
                         Vec::with_capacity(items.len());
                     let mut l15_misses: Vec<ClaimedThumb> = Vec::new();
 
@@ -760,78 +945,110 @@ impl ThumbEngine {
                             continue;
                         }
                         if let Some(blob) = shared_l2.compressed_cache.get(item.key) {
-                            hits.push((item, blob, false));
+                            l15_hits.push((item, blob, false));
                         } else {
                             l15_misses.push(item);
                         }
                     }
 
-                    // Paso 2: Solo las claves faltantes en L1.5 consultan SQLite en 1 lote (`rarray`)
-                    if !l15_misses.is_empty() {
-                        let miss_keys: Vec<u128> = l15_misses.iter().map(|it| it.key).collect();
-                        let mut found = shared_l2.disk_cache.get_bytes_batch(&miss_keys);
-                        let epoch_now = shared_l2.cache_epoch.load(Ordering::Acquire);
-                        for item in l15_misses {
-                            if item.is_cancelled() {
-                                item.finish_stale();
-                                continue;
-                            }
-                            if let Some((bytes, needs_touch)) = found.remove(&item.key) {
-                                let blob: Arc<[u8]> = Arc::from(bytes);
-                                if shared_l2.cache_epoch.load(Ordering::Acquire) == epoch_now {
-                                    shared_l2.compressed_cache.insert(item.key, blob.clone());
-                                }
-                                hits.push((item, blob, needs_touch));
-                            } else {
-                                dispatch_to_l3(&shared_l2, &l3_img_for_l2, &l3_slow_for_l2, item);
-                            }
-                        }
-                    }
+                    let pool_ref = l2_self_for_worker.get().and_then(Weak::upgrade);
 
-                    if hits.is_empty() {
-                        return;
-                    }
-
-                    // El hilo actual decodifica el primer acierto; el resto se reparte en paralelo al pool L2.
-                    let mut iter = hits.into_iter();
-                    let first_hit = iter.next();
-                    if let Some(pool_ref) = l2_self_for_worker.get().and_then(Weak::upgrade) {
-                        for (item, bytes, needs_touch) in iter {
-                            let prio = item.effective_priority();
-                            let cancel = item.cancel.clone();
-                            pool_ref.submit(
-                                prio,
-                                cancel,
-                                L2Job::DecodeBytes {
-                                    item,
-                                    bytes,
-                                    needs_touch,
-                                },
-                            );
-                        }
-                    } else {
-                        for (item, bytes, needs_touch) in iter {
-                            process_l2_decode_hit(
+                    // Despachar los hits de L1.5 ANTES de consultar SQLite para que se decodifiquen
+                    // en paralelo con el acceso a disco de los misses.
+                    if !l15_hits.is_empty() {
+                        if l15_misses.is_empty() {
+                            fanout_l2_hits(
                                 &shared_l2,
                                 &l3_img_for_l2,
                                 &l3_slow_for_l2,
-                                item,
-                                &bytes,
-                                needs_touch,
+                                pool_ref.as_ref(),
+                                l15_hits,
+                                true,
                             );
+                            return;
                         }
-                    }
-
-                    if let Some((item, bytes, needs_touch)) = first_hit {
-                        process_l2_decode_hit(
+                        fanout_l2_hits(
                             &shared_l2,
                             &l3_img_for_l2,
                             &l3_slow_for_l2,
-                            item,
-                            &bytes,
-                            needs_touch,
+                            pool_ref.as_ref(),
+                            l15_hits,
+                            false,
                         );
                     }
+
+                    if l15_misses.is_empty() {
+                        return;
+                    }
+
+                    // Paso 2: Solo las claves faltantes en L1.5 consultan SQLite en 1 lote (`rarray`)
+                    let miss_keys: Vec<u128> = l15_misses.iter().map(|it| it.key).collect();
+                    let epoch_now = shared_l2.cache_epoch.load(Ordering::Acquire);
+                    let mut found = shared_l2.disk_cache.get_bytes_batch(&miss_keys);
+
+                    let mut l2_hits: Vec<(ClaimedThumb, Arc<Vec<u8>>, bool)> =
+                        Vec::with_capacity(found.len());
+                    let mut l3_img_batch: Vec<(
+                        ThumbPriority,
+                        Option<ThumbCancelToken>,
+                        ClaimedThumb,
+                    )> = Vec::new();
+                    let mut l3_slow_batch: Vec<(
+                        ThumbPriority,
+                        Option<ThumbCancelToken>,
+                        ClaimedThumb,
+                    )> = Vec::new();
+                    let mut any_l3_visible = false;
+
+                    for item in l15_misses {
+                        if item.is_cancelled() {
+                            item.finish_stale();
+                            continue;
+                        }
+                        if let Some((bytes, needs_touch)) = found.remove(&item.key) {
+                            let blob = Arc::new(bytes);
+                            let _ = with_current_cache_epoch(
+                                &shared_l2.cache_write_lock,
+                                &shared_l2.cache_epoch,
+                                epoch_now,
+                                || shared_l2.compressed_cache.insert(item.key, blob.clone()),
+                            );
+                            l2_hits.push((item, blob, needs_touch));
+                        } else if !item.allow_cold_decode {
+                            item.finish_cache_miss();
+                        } else {
+                            let prio = item.effective_priority();
+                            if prio == ThumbPriority::Visible {
+                                any_l3_visible = true;
+                            }
+                            let cancel = item.cancel.clone();
+                            if is_slow_media_lane(Path::new(&item.path), &item.media_type) {
+                                l3_slow_batch.push((prio, cancel, item));
+                            } else {
+                                l3_img_batch.push((prio, cancel, item));
+                            }
+                        }
+                    }
+
+                    if !l3_img_batch.is_empty() {
+                        l3_img_for_l2.submit_batch(l3_img_batch);
+                    }
+                    if !l3_slow_batch.is_empty() {
+                        l3_slow_for_l2.submit_batch(l3_slow_batch);
+                    }
+                    if any_l3_visible {
+                        shared_l2.encode_queue.notify_p0_arrived();
+                    }
+
+                    // El hilo actual decodifica el primer acierto L2; el resto se reparte en 1 lote al pool L2.
+                    fanout_l2_hits(
+                        &shared_l2,
+                        &l3_img_for_l2,
+                        &l3_slow_for_l2,
+                        pool_ref.as_ref(),
+                        l2_hits,
+                        true,
+                    );
                 }
                 L2Job::DecodeBytes {
                     item,
@@ -859,32 +1076,60 @@ impl ThumbEngine {
         );
         let _ = l2_self_weak.set(Arc::downgrade(&l2_fast_pool));
 
-        let w_l2 = Arc::downgrade(&l2_fast_pool);
-        let w_img = Arc::downgrade(&l3_image_pool);
-        let w_slow = Arc::downgrade(&l3_slow_pool);
+        let w_l2_fast = Arc::downgrade(&l2_fast_pool);
+        let w_img_fast = Arc::downgrade(&l3_image_pool);
+        let wake_fast_pools: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(p) = w_l2_fast.upgrade() {
+                p.wake_all();
+            }
+            if let Some(p) = w_img_fast.upgrade() {
+                p.wake_all();
+            }
+        });
+
+        let w_slow_only = Arc::downgrade(&l3_slow_pool);
+        let wake_slow_pool: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(p) = w_slow_only.upgrade() {
+                p.wake_all();
+            }
+        });
+
+        let wf = wake_fast_pools.clone();
+        let ws = wake_slow_pool.clone();
         let wake_all_pools: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if let Some(p) = w_l2.upgrade() {
-                p.wake_all();
-            }
-            if let Some(p) = w_img.upgrade() {
-                p.wake_all();
-            }
-            if let Some(p) = w_slow.upgrade() {
-                p.wake_all();
-            }
+            (wf)();
+            (ws)();
         });
 
         Ok(Arc::new(Self {
             thumbs_dir,
             shared,
             in_flight: Arc::new(Mutex::new(HashMap::with_capacity(64))),
-            pending_visible,
+            pending_visible_fast,
+            pending_visible_slow,
+            wake_fast_pools,
+            wake_slow_pool,
             wake_all_pools,
             l2_fast_pool,
             l3_image_pool,
             l3_slow_pool,
             encode_handles: Mutex::new(encode_handles),
         }))
+    }
+
+    #[inline]
+    fn acquire_visible_guard(&self, path: &str, media_type: &str) -> VisibleWorkGuard {
+        if is_slow_media_lane(Path::new(path), media_type) {
+            VisibleWorkGuard::acquire(
+                self.pending_visible_slow.clone(),
+                self.wake_slow_pool.clone(),
+            )
+        } else {
+            VisibleWorkGuard::acquire(
+                self.pending_visible_fast.clone(),
+                self.wake_fast_pools.clone(),
+            )
+        }
     }
 
     /// Invalida coherentemente una clave en L1.5 (RAM comprimida) y L2 (SQLite).
@@ -902,7 +1147,21 @@ impl ThumbEngine {
     /// Número de miniaturas Visibles (Prioridad 0) actualmente en cola o decodificándose en el motor.
     #[inline]
     pub fn pending_visible_count(&self) -> usize {
-        self.pending_visible.load(Ordering::Acquire)
+        self.pending_visible_fast.load(Ordering::Acquire)
+            + self.pending_visible_slow.load(Ordering::Acquire)
+    }
+
+    /// Número de miniaturas Visibles (Prioridad 0) actualmente en el carril rápido (L2 + imágenes nativas).
+    #[inline]
+    pub fn pending_visible_fast_count(&self) -> usize {
+        self.pending_visible_fast.load(Ordering::Acquire)
+    }
+
+    pub fn is_in_flight(&self, key: u128) -> bool {
+        self.in_flight
+            .lock()
+            .map(|in_flight| in_flight.contains_key(&key))
+            .unwrap_or(true)
     }
 
     /// Purga instantáneamente solicitudes fuera de pantalla o de overscan invalidado de los 3 carriles y Windows Shell.
@@ -990,7 +1249,10 @@ impl ThumbEngine {
             }
 
             let target_size = item.max_size.clamp(120, 800);
-            let promoted_flag = item.cancel.as_ref().and_then(ThumbCancelToken::promoted_flag);
+            let promoted_flag = item
+                .cancel
+                .as_ref()
+                .and_then(ThumbCancelToken::promoted_flag);
             let batch_flag = (item.priority == ThumbPriority::Overscan)
                 .then(|| overscan_batch_promoted.clone())
                 .flatten();
@@ -1010,12 +1272,8 @@ impl ThumbEngine {
                         }
                         _ => {}
                     }
-                    let visible_guard = (item.priority == ThumbPriority::Visible).then(|| {
-                        VisibleWorkGuard::acquire(
-                            self.pending_visible.clone(),
-                            self.wake_all_pools.clone(),
-                        )
-                    });
+                    let visible_guard = (item.priority == ThumbPriority::Visible)
+                        .then(|| self.acquire_visible_guard(&item.path, &item.media_type));
                     claimed_batch.push(ClaimedThumb {
                         path: item.path,
                         media_type: item.media_type,
@@ -1024,9 +1282,9 @@ impl ThumbEngine {
                         priority: item.priority,
                         cancel: item.cancel,
                         allow_cold_decode,
-                        guard,
+                        guard: Some(guard),
                         _visible_guard: visible_guard,
-                        responder: ThumbResponder::Callback(cb.clone()),
+                        responder: Some(ThumbResponder::Callback(cb.clone())),
                     });
                 }
                 Ok(Err((rx, promoted_now))) => {
@@ -1034,12 +1292,8 @@ impl ThumbEngine {
                         (self.wake_all_pools)();
                         self.shared.encode_queue.notify_p0_arrived();
                     }
-                    let waiter_visible_guard = (item.priority == ThumbPriority::Visible).then(|| {
-                        VisibleWorkGuard::acquire(
-                            self.pending_visible.clone(),
-                            self.wake_all_pools.clone(),
-                        )
-                    });
+                    let waiter_visible_guard = (item.priority == ThumbPriority::Visible)
+                        .then(|| self.acquire_visible_guard(&item.path, &item.media_type));
                     let engine = self.clone();
                     let cb_wait = cb.clone();
                     let key = item.key;
@@ -1119,13 +1373,15 @@ impl ThumbEngine {
                     if !allow_cold_decode {
                         return Err("cache_miss".to_string());
                     }
-                    if item.cancel.as_ref().is_some_and(|c| c.is_cancelled()) || stale_retries >= 4 {
+                    if item.cancel.as_ref().is_some_and(|c| c.is_cancelled()) || stale_retries >= 4
+                    {
                         return Err("stale".to_string());
                     }
                     stale_retries += 1;
                 }
                 InFlightState::Stale => {
-                    if item.cancel.as_ref().is_some_and(|c| c.is_cancelled()) || stale_retries >= 4 {
+                    if item.cancel.as_ref().is_some_and(|c| c.is_cancelled()) || stale_retries >= 4
+                    {
                         return Err("stale".to_string());
                     }
                     stale_retries += 1;
@@ -1138,7 +1394,10 @@ impl ThumbEngine {
             if item.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                 return Err("stale".to_string());
             }
-            let promoted_flag = item.cancel.as_ref().and_then(ThumbCancelToken::promoted_flag);
+            let promoted_flag = item
+                .cancel
+                .as_ref()
+                .and_then(ThumbCancelToken::promoted_flag);
             match self.try_claim_in_flight(item.key, item.priority, promoted_flag, None)? {
                 Ok(guard) => {
                     return self
@@ -1179,9 +1438,8 @@ impl ThumbEngine {
     ) -> Result<DecodedThumb, String> {
         let (tx, rx) = oneshot::channel();
         let cancel_clone = cancel.clone();
-        let visible_guard = (priority == ThumbPriority::Visible).then(|| {
-            VisibleWorkGuard::acquire(self.pending_visible.clone(), self.wake_all_pools.clone())
-        });
+        let visible_guard = (priority == ThumbPriority::Visible)
+            .then(|| self.acquire_visible_guard(&path, &media_type));
         let claimed = ClaimedThumb {
             path,
             media_type,
@@ -1190,9 +1448,9 @@ impl ThumbEngine {
             priority,
             cancel,
             allow_cold_decode,
-            guard,
+            guard: Some(guard),
             _visible_guard: visible_guard,
-            responder: ThumbResponder::Oneshot(tx),
+            responder: Some(ThumbResponder::Oneshot(tx)),
         };
         self.l2_fast_pool.submit(
             priority,
@@ -1277,10 +1535,16 @@ impl ThumbEngine {
     }
 
     pub fn clear_cache(&self) {
+        let _guard = self
+            .shared
+            .cache_write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.shared.cache_epoch.fetch_add(1, Ordering::AcqRel);
         self.shared.encode_queue.clear_stale();
         self.shared.compressed_cache.clear();
         self.shared.disk_cache.clear_sync();
+        drop(_guard);
         cleanup_legacy_shard_files(&self.thumbs_dir);
     }
 }
@@ -1289,6 +1553,72 @@ impl ThumbEngine {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn panicking_claimed_thumb_completes_its_responder() {
+        let key = 42;
+        let map = Arc::new(Mutex::new(HashMap::new()));
+        let (state_tx, _state_rx) = watch::channel(InFlightState::Pending);
+        let (done_tx, done_rx) = mpsc::channel();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _claimed = ClaimedThumb {
+                path: "test.jpg".to_string(),
+                media_type: "image".to_string(),
+                target_size: 400,
+                key,
+                priority: ThumbPriority::Visible,
+                cancel: None,
+                allow_cold_decode: true,
+                guard: Some(InFlightGuard {
+                    map,
+                    key,
+                    tx: state_tx,
+                    state: InFlightState::Pending,
+                }),
+                _visible_guard: None,
+                responder: Some(ThumbResponder::Callback(Arc::new(move |key, result| {
+                    let _ = done_tx.send((key, result));
+                }))),
+            };
+            panic!("simulated thumbnail worker panic");
+        }));
+        assert!(result.is_err());
+
+        let (result_key, result) = done_rx.recv().unwrap();
+        assert_eq!(result_key, key);
+        assert!(matches!(
+            result,
+            Err(err) if err == "Miniatura no disponible"
+        ));
+    }
+
+    #[test]
+    fn stale_cache_epoch_cannot_repopulate_compressed_cache_after_clear() {
+        let cache = ShardedCompressedCache::new(1, 1024, 1024);
+        let cache_epoch = AtomicU64::new(0);
+        let write_lock = Mutex::new(());
+        let old_epoch = cache_epoch.load(Ordering::Acquire);
+
+        assert!(
+            with_current_cache_epoch(&write_lock, &cache_epoch, old_epoch, || {
+                cache.insert(7, Arc::new(vec![1, 2, 3]));
+            })
+            .is_some()
+        );
+        {
+            let _guard = write_lock.lock().unwrap();
+            cache_epoch.fetch_add(1, Ordering::AcqRel);
+            cache.clear();
+        }
+
+        assert!(
+            with_current_cache_epoch(&write_lock, &cache_epoch, old_epoch, || {
+                cache.insert(7, Arc::new(vec![4, 5, 6]));
+            })
+            .is_none()
+        );
+        assert!(cache.get(7).is_none());
+    }
 
     #[test]
     fn in_flight_waiter_retries_when_cancelled_leader_returns_stale() {
@@ -1343,7 +1673,14 @@ mod tests {
         let res = rt.block_on(async move {
             let waiter = tokio::spawn(async move {
                 eng_clone
-                    .get_or_generate(path_str, "image".to_string(), last_mod, size, max_size, None)
+                    .get_or_generate(
+                        path_str,
+                        "image".to_string(),
+                        last_mod,
+                        size,
+                        max_size,
+                        None,
+                    )
                     .await
             });
             // Dar tiempo a que el suscriptor se enganche al canal del líder viejo
@@ -1458,7 +1795,12 @@ mod tests {
         }
         assert!(results.get(&k_cached).unwrap().is_ok());
         assert_eq!(
-            results.get(&k_cold).unwrap().as_ref().err().map(String::as_str),
+            results
+                .get(&k_cold)
+                .unwrap()
+                .as_ref()
+                .err()
+                .map(String::as_str),
             Some("cache_miss")
         );
 
@@ -1520,7 +1862,10 @@ mod tests {
     fn encode_queue_applies_backpressure_dedups_yields_for_p0_and_shuts_down_cleanly() {
         let q = Arc::new(EncodeQueue::new(2));
         let epoch = Arc::new(AtomicU64::new(1));
-        let dummy = || DecodedThumb::from_rgba_slice(4, 4, &vec![255u8; 4 * 4 * 4]);
+        let dummy = || EncodePayload::Raw {
+            thumb: DecodedThumb::from_rgba_slice(4, 4, &vec![255u8; 4 * 4 * 4]),
+            is_opaque: true,
+        };
 
         q.push_with_p0_yield(&epoch, 1, 10, dummy(), None, || false);
         // Duplicado debe deduplicarse sin consumir segundo slot
@@ -1574,10 +1919,8 @@ mod tests {
         let vp = Arc::new(ViewportWindow::new_unbounded());
         vp.update(20, 40, 30);
 
-        let ov_cancelled =
-            ThumbCancelToken::for_overscan_row(gen_c.clone(), 3, vp.clone(), 35);
-        let ov_promoted =
-            ThumbCancelToken::for_overscan_row(gen_c.clone(), 3, vp.clone(), 32);
+        let ov_cancelled = ThumbCancelToken::for_overscan_row(gen_c.clone(), 3, vp.clone(), 35);
+        let ov_promoted = ThumbCancelToken::for_overscan_row(gen_c.clone(), 3, vp.clone(), 32);
 
         assert!(!ov_cancelled.is_cancelled());
         assert!(!ov_promoted.is_cancelled());
@@ -1809,7 +2152,10 @@ mod tests {
             }),
         );
 
-        assert!(p1_flag.load(Ordering::Acquire), "P1 debe haberse promovido a P0");
+        assert!(
+            p1_flag.load(Ordering::Acquire),
+            "P1 debe haberse promovido a P0"
+        );
         assert!(
             p1_batch_flag.load(Ordering::Acquire),
             "lote L2 de P1 debe haberse promovido a P0"
@@ -1827,11 +2173,21 @@ mod tests {
 
         let mut outcomes = HashMap::new();
         for _ in 0..2 {
-            let (k, r) = done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let (k, r) = done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
             outcomes.insert(k, r);
         }
         assert!(outcomes.get(&key_ok).unwrap().is_ok());
-        assert_eq!(outcomes.get(&key_cancel).unwrap().as_ref().err().map(String::as_str), Some("stale"));
+        assert_eq!(
+            outcomes
+                .get(&key_cancel)
+                .unwrap()
+                .as_ref()
+                .err()
+                .map(String::as_str),
+            Some("stale")
+        );
 
         // Esperar un instante para que las tareas Tokio ejecuten el Drop del guardia tras `cb_wait`
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -1844,6 +2200,70 @@ mod tests {
             "pending_visible_count debe volver exactamente a 0 sin fugas ni underflow"
         );
 
+        engine.shutdown();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn slow_visible_video_does_not_block_fast_image_overscan() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!(
+            "azuramedia_test_slow_fast_decouple_{}_{}",
+            std::process::id(),
+            id
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let img_path = tmp.join("fast_ov.png");
+        image::RgbaImage::from_pixel(64, 48, image::Rgba([80, 180, 120, 255]))
+            .save(&img_path)
+            .unwrap();
+        let meta = fs::metadata(&img_path).unwrap();
+        let path_s = img_path.to_string_lossy().to_string();
+        let lm = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let sz = meta.len();
+        let max_size = 240u32;
+        let key = thumb_hash_u128(&path_s, lm, sz, max_size);
+
+        let engine = ThumbEngine::init(tmp.join("cache")).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Simular un video visible (P0) activo en el carril lento
+        engine.pending_visible_slow.store(1, Ordering::Release);
+
+        let (tx, rx) = mpsc::channel();
+        engine.fetch_batch(
+            rt.handle(),
+            vec![ThumbBatchItem {
+                path: path_s,
+                media_type: "image".to_string(),
+                max_size,
+                key,
+                priority: ThumbPriority::Overscan,
+                cancel: None,
+            }],
+            true,
+            Arc::new(move |k, r| {
+                let _ = tx.send((k, r));
+            }),
+        );
+
+        let (rk, rres) = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("el overscan de imagen NO debe quedar bloqueado por un video visible lento");
+        assert_eq!(rk, key);
+        assert!(rres.is_ok());
+
+        engine.pending_visible_slow.store(0, Ordering::Release);
         engine.shutdown();
         let _ = fs::remove_dir_all(&tmp);
     }

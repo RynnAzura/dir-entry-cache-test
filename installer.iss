@@ -1,5 +1,5 @@
 #define MyAppName "AzuraMedia Native"
-#define MyAppVersion "0.1.1"
+#define MyAppVersion "0.1.2"
 #define MyAppPublisher "Miguel Montes"
 #define MyAppExeName "azuramedia-native.exe"
 

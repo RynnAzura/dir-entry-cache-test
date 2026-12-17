@@ -147,13 +147,42 @@ impl GridLayoutEngine {
         (first.saturating_sub(1), (last + 1).min(len - 1))
     }
 
-    pub(super) fn visible_media_rows(&self, scroll_y: f32, viewport_h: f32) -> Vec<usize> {
+    /// Dado una fila superior `top_row`, calcula la última fila que cabe en `viewport_h`
+    /// usando alturas locales exactas (inmune al desfase de `content-height` de `ListView`).
+    pub(super) fn row_span_down_from(&self, top_row: usize, viewport_h: f32) -> usize {
+        let len = self.rows.len();
+        if len == 0 {
+            return 0;
+        }
+        let top = top_row.min(len - 1);
+        let start_y = self.row_offsets[top];
+        let bottom_y = start_y + viewport_h.max(400.0);
+        let last_excl = self.row_offsets[..len].partition_point(|&y| y <= bottom_y);
+        last_excl.saturating_sub(1).max(top).min(len - 1)
+    }
+
+    /// Dado una fila inferior `bot_row`, calcula la primera fila que cabe en `viewport_h`
+    /// hacia arriba desde el borde inferior de `bot_row`.
+    pub(super) fn row_span_up_from(&self, bot_row: usize, viewport_h: f32) -> usize {
+        let len = self.rows.len();
+        if len == 0 {
+            return 0;
+        }
+        let bot = bot_row.min(len - 1);
+        let end_y = self.row_offsets[bot + 1];
+        let top_y = (end_y - viewport_h.max(400.0)).max(0.0);
+        self.row_offsets[1..=bot + 1]
+            .partition_point(|&row_end| row_end < top_y)
+            .min(bot)
+    }
+
+    pub(super) fn visible_media_rows_in_range(&self, first: usize, last: usize) -> Vec<usize> {
         if self.rows.is_empty() {
             return Vec::new();
         }
-        let (f, l) = self.visible_row_range(scroll_y, viewport_h);
-        let start = f.saturating_sub(12);
-        let end = (l + 12).min(self.rows.len() - 1);
+        let max_row = self.rows.len() - 1;
+        let start = first.min(max_row).saturating_sub(12);
+        let end = last.min(max_row).saturating_add(12).min(max_row);
         (start..=end)
             .filter(|&r| {
                 matches!(
@@ -610,15 +639,15 @@ impl GridLayoutEngine {
         let row_usable_w = (self.usable_w - if has_multiple_years { 58.0 } else { 0.0 }).max(200.0);
         let (uniform_cols, uniform_card_w, uniform_card_h) =
             if has_multiple_years && !self.justified {
-            let target_w = self.target_col_w.max(120.0);
-            let c = ((row_usable_w + TILE_GAP) / target_w).floor().max(1.0) as usize;
-            let w = ((row_usable_w - (c.saturating_sub(1) as f32 * TILE_GAP)) / c as f32)
-                .clamp(110.0, 320.0);
-            let h = (w * 0.74).round();
-            (c, w, h)
-        } else {
-            (cols, self.card_w, self.card_h)
-        };
+                let target_w = self.target_col_w.max(120.0);
+                let c = ((row_usable_w + TILE_GAP) / target_w).floor().max(1.0) as usize;
+                let w = ((row_usable_w - (c.saturating_sub(1) as f32 * TILE_GAP)) / c as f32)
+                    .clamp(110.0, 320.0);
+                let h = (w * 0.74).round();
+                (c, w, h)
+            } else {
+                (cols, self.card_w, self.card_h)
+            };
         self.effective_card_w = uniform_card_w;
 
         let mut cur_y = 0.0f32;
@@ -699,9 +728,7 @@ impl GridLayoutEngine {
         if self.year_jumps.len() <= 1 {
             return None;
         }
-        let idx = self
-            .year_jumps
-            .partition_point(|(_, _, r)| *r <= row_idx);
+        let idx = self.year_jumps.partition_point(|(_, _, r)| *r <= row_idx);
         Some(idx.saturating_sub(1))
     }
 
@@ -710,7 +737,10 @@ impl GridLayoutEngine {
         self.build_year_jump_items_with_active(active)
     }
 
-    pub(super) fn build_year_jump_items_for_row(&mut self, row_idx: usize) -> Vec<TimelineYearJump> {
+    pub(super) fn build_year_jump_items_for_row(
+        &mut self,
+        row_idx: usize,
+    ) -> Vec<TimelineYearJump> {
         let active = self.compute_active_year_for_row(row_idx);
         self.build_year_jump_items_with_active(active)
     }
@@ -871,7 +901,8 @@ mod tests {
                 ..
             } = *plan
             {
-                let fw: f32 = engine.folder_tile_widths[folder_start..(folder_start + folder_count)]
+                let fw: f32 = engine.folder_tile_widths
+                    [folder_start..(folder_start + folder_count)]
                     .iter()
                     .sum();
                 let mw: f32 = engine.tile_widths[media_start..(media_start + media_count)]
@@ -885,7 +916,10 @@ mod tests {
 
         // Índices multimedia y ScrollAnchor sobre la fila mixta y filas posteriores
         assert_eq!(engine.find_media_row(0), Some(0));
-        assert_eq!(engine.find_media_rows_in_range(0, ratios.len()).first(), Some(&0));
+        assert_eq!(
+            engine.find_media_rows_in_range(0, ratios.len()).first(),
+            Some(&0)
+        );
         let (anchor, sub) = engine.find_anchor_at_offset(engine.row_offsets[1] + 5.0);
         assert!(matches!(anchor, ScrollAnchor::Media { .. }));
         engine.usable_w = 680.0;

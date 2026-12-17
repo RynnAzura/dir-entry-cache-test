@@ -12,30 +12,42 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::{Rc, Weak as RcWeak};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::helpers::{badge_for_entry, decoded_to_slint_image};
 use super::layout::{GridLayoutEngine, RowPlan, ScrollAnchor};
 use super::lru::{PageLru, UiThumbLru};
 use super::selection::SelectionState;
+use super::thumb_cache_loader;
 use super::{PAGE_SIZE, run_on_ui};
 
 const FAST_ALIVE_ROW_MARGIN: usize = 2;
-const FAST_SCROLL_ENTER_PX_S: f32 = 1800.0;
-const FAST_SCROLL_EXIT_PX_S: f32 = 600.0;
+const FAST_SCROLL_ENTER_PX_S: f32 = 3400.0;
+const FAST_SCROLL_EXIT_PX_S: f32 = 1200.0;
 const DIR_HYSTERESIS_PX: f32 = 28.0;
 const BIG_JUMP_VIEWPORT_RATIO: f32 = 0.85;
-const SCROLL_SETTLE_MS: u64 = 55;
+const SCROLL_SETTLE_MS: u64 = 35;
 const OVERSCAN_SETTLE_DELAY_MS: u64 = 30;
 const OVERSCAN_SMOOTH_DELAY_MS: u64 = 60;
 const MAX_OVERSCAN_BATCH_ITEMS: usize = 48;
 const MAX_OVERSCAN_PAGES_PER_BURST: usize = 2;
-const CACHE_MISS_RETRY_MS: u64 = 20;
 const STALE_RETRY_MS: u64 = 55;
-const UI_THUMB_BATCH_WINDOW_MS: u64 = 10;
-const MAX_UI_THUMBS_PER_FRAME: usize = 24;
+const UI_THUMB_BATCH_WINDOW_MS: u64 = 8;
+const MAX_UI_THUMBS_PER_FRAME: usize = 40;
+const ACTIVE_ROW_MODEL_PRUNE_THRESHOLD: usize = 36;
+const ACTIVE_ROW_MODEL_KEEP_MARGIN: usize = 8;
+
+/// Nivel máximo de solicitud ya en vuelo para una clave de miniatura.
+/// Permite promover instantáneamente `VisibleCacheOnly -> VisibleCold` al frenar el scroll
+/// sin esperar a que vuelva `cache_miss` + timer de reintento.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ThumbRequestState {
+    Overscan = 0,
+    VisibleCacheOnly = 1,
+    VisibleCold = 2,
+}
 
 pub(super) struct CompletedThumbEvent<T = DecodedThumb> {
     pub(super) gen_id: u64,
@@ -51,7 +63,7 @@ struct ThumbUiBatcherInner<T> {
 
 /// Acumulador concurrente de entregas hacia el hilo UI:
 /// - Primer resultado tras inactividad: latencia 0 ms (despacho inmediato).
-/// - Ráfagas: coalescing a como máximo 1 flush pendiente por ventana de ~10 ms.
+/// - Ráfagas: coalescing a como máximo 1 flush pendiente por ventana de ~8 ms.
 pub(super) struct ThumbUiBatcher<T = DecodedThumb> {
     window: Duration,
     inner: Mutex<ThumbUiBatcherInner<T>>,
@@ -95,8 +107,11 @@ impl<T> ThumbUiBatcher<T> {
     }
 
     /// Reencola al frente el remanente diferido por el tope por frame (`MAX_UI_THUMBS_PER_FRAME`)
-    /// y devuelve `Some(delay)` si corresponde agendar el próximo tick de 10 ms.
-    pub(super) fn requeue_front(&self, mut deferred: Vec<CompletedThumbEvent<T>>) -> Option<Duration> {
+    /// y devuelve `Some(delay)` si corresponde agendar el próximo tick de UI.
+    pub(super) fn requeue_front(
+        &self,
+        mut deferred: Vec<CompletedThumbEvent<T>>,
+    ) -> Option<Duration> {
         if deferred.is_empty() {
             return None;
         }
@@ -121,29 +136,40 @@ impl<T> ThumbUiBatcher<T> {
             guard.queue.retain(|ev| ev.gen_id == active_gen);
         }
     }
+
+    fn has_pending_key(&self, key: u128) -> bool {
+        self.inner
+            .lock()
+            .map(|guard| guard.queue.iter().any(|event| event.key == key))
+            .unwrap_or(true)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UiThumbBucket {
-    /// Dentro del rango visible (`vis_first..=vis_last`) o extra (filmstrip/portada).
+    /// Dentro del rango visible (`vis_first..=vis_last`), modelo de fila activo o extra (filmstrip/portada).
     Visible,
-    /// Dentro de la ventana viva `[alive_lo, alive_hi]` (overscan).
+    /// Dentro de la ventana viva `[alive_lo, alive_hi]` pero fuera de modelos activos:
+    /// solo inserta en `UiThumbLru` sin provocar repintado ni gastar presupuesto de render del frame.
     Overscan,
-    /// Fuera de la ventana viva: descartar sin subir textura ni tocar `UiThumbLru`.
+    /// Fuera de la ventana viva: descartar sin tocar `UiThumbLru`.
     Discard,
 }
 
 struct PrioritizedUiBatch<T> {
-    ready_ok: Vec<(u128, T)>,
+    ready_visible: Vec<(u128, T)>,
+    ready_overscan_cache: Vec<(u128, T)>,
     ready_err: Vec<(u128, String)>,
-    discarded_keys: Vec<u128>,
+    ready_outside_cache: Vec<(u128, T)>,
     deferred: Vec<CompletedThumbEvent<T>>,
 }
 
-/// Prioriza y acota un lote de miniaturas listas para un único tick de UI (`<= max_uploads`):
-/// - Descarta `Ok` fuera de la ventana viva sin gastar presupuesto de subida.
-/// - Procesa siempre `Visible` antes que `Overscan`.
-/// - Devuelve cualquier exceso vivo en `deferred` para drenarlo en el siguiente tick de 10 ms.
+/// Prioriza y acota un lote de miniaturas listas para un único tick de UI:
+/// - Conserva en caché acotada los `Ok` fuera de la ventana viva sin repintar las filas.
+/// - Aplica el tope `max_uploads` únicamente a `Visible` (actualizaciones de modelos/render)
+///   y difiere el exceso visible al siguiente tick de 8 ms.
+/// - Enruta `Overscan` puro directo a `ready_overscan_cache` (inserción O(1) en `UiThumbLru`
+///   sin repintado de widgets ni robo de presupuesto a las celdas visibles).
 fn prioritize_and_cap_ui_batch<T>(
     coalesced: Vec<(u128, Result<T, String>)>,
     active_gen: u64,
@@ -151,52 +177,38 @@ fn prioritize_and_cap_ui_batch<T>(
     classify_ok: impl Fn(u128) -> UiThumbBucket,
 ) -> PrioritizedUiBatch<T> {
     let cap = max_uploads.max(1);
-    let mut visible_ok: Vec<(u128, T)> = Vec::new();
-    let mut overscan_ok: Vec<(u128, T)> = Vec::new();
+    let mut ready_visible: Vec<(u128, T)> = Vec::with_capacity(cap.min(coalesced.len()));
+    let mut ready_overscan_cache: Vec<(u128, T)> = Vec::new();
     let mut ready_err: Vec<(u128, String)> = Vec::new();
-    let mut discarded_keys: Vec<u128> = Vec::new();
+    let mut ready_outside_cache: Vec<(u128, T)> = Vec::new();
+    let mut deferred: Vec<CompletedThumbEvent<T>> = Vec::new();
 
     for (key, res) in coalesced {
         match res {
             Ok(val) => match classify_ok(key) {
-                UiThumbBucket::Visible => visible_ok.push((key, val)),
-                UiThumbBucket::Overscan => overscan_ok.push((key, val)),
-                UiThumbBucket::Discard => discarded_keys.push(key),
+                UiThumbBucket::Visible => {
+                    if ready_visible.len() < cap {
+                        ready_visible.push((key, val));
+                    } else {
+                        deferred.push(CompletedThumbEvent {
+                            gen_id: active_gen,
+                            key,
+                            result: Ok(val),
+                        });
+                    }
+                }
+                UiThumbBucket::Overscan => ready_overscan_cache.push((key, val)),
+                UiThumbBucket::Discard => ready_outside_cache.push((key, val)),
             },
             Err(err) => ready_err.push((key, err)),
         }
     }
 
-    let mut ready_ok: Vec<(u128, T)> = Vec::with_capacity(cap.min(visible_ok.len() + overscan_ok.len()));
-    let mut deferred: Vec<CompletedThumbEvent<T>> = Vec::new();
-
-    for (key, val) in visible_ok {
-        if ready_ok.len() < cap {
-            ready_ok.push((key, val));
-        } else {
-            deferred.push(CompletedThumbEvent {
-                gen_id: active_gen,
-                key,
-                result: Ok(val),
-            });
-        }
-    }
-    for (key, val) in overscan_ok {
-        if ready_ok.len() < cap {
-            ready_ok.push((key, val));
-        } else {
-            deferred.push(CompletedThumbEvent {
-                gen_id: active_gen,
-                key,
-                result: Ok(val),
-            });
-        }
-    }
-
     PrioritizedUiBatch {
-        ready_ok,
+        ready_visible,
+        ready_overscan_cache,
         ready_err,
-        discarded_keys,
+        ready_outside_cache,
         deferred,
     }
 }
@@ -454,15 +466,9 @@ impl ScrollKinematics {
         }
 
         let big_jump = abs_delta >= viewport_h.max(200.0) * BIG_JUMP_VIEWPORT_RATIO;
-        let next_fast = if big_jump
-            || inst_px_s > FAST_SCROLL_ENTER_PX_S
-            || self.ema_velocity_px_s > FAST_SCROLL_ENTER_PX_S
-        {
+        let next_fast = if big_jump || self.ema_velocity_px_s > FAST_SCROLL_ENTER_PX_S {
             true
-        } else if was_fast
-            && self.ema_velocity_px_s < FAST_SCROLL_EXIT_PX_S
-            && inst_px_s < FAST_SCROLL_EXIT_PX_S
-        {
+        } else if was_fast && self.ema_velocity_px_s < FAST_SCROLL_EXIT_PX_S {
             false
         } else {
             was_fast
@@ -605,6 +611,7 @@ struct GridState {
     thumb_max_size: u32,
     viewport_h: f32,
     scroll_y: f32,
+    observed_vis_range: Option<(usize, usize)>,
     kinematics: ScrollKinematics,
     last_scroll_time: Instant,
     fast_scrolling: bool,
@@ -622,10 +629,12 @@ struct GridState {
     layout: GridLayoutEngine,
     pages: PageLru,
     ui_thumbs: UiThumbLru,
-    requested_thumbs: HashMap<u128, ThumbPriority>,
+    requested_thumbs: HashMap<u128, ThumbRequestState>,
     extra_requested_thumbs: HashSet<u128>,
     thumb_waiters: HashMap<u128, Vec<(usize, usize)>>,
     active_row_models: HashMap<usize, Rc<VecModel<TileItem>>>,
+    pending_row_thumbs: Vec<ThumbBatchItem>,
+    row_dispatch_scheduled: bool,
 }
 
 pub(super) enum SelectedFavStatus {
@@ -635,26 +644,147 @@ pub(super) enum SelectedFavStatus {
 
 impl GridState {
     #[inline]
-    fn claim_visible_key(requested: &mut HashMap<u128, ThumbPriority>, key: u128) -> bool {
-        if requested.get(&key).copied() == Some(ThumbPriority::Visible) {
+    fn claim_visible_key(
+        requested: &mut HashMap<u128, ThumbRequestState>,
+        key: u128,
+        allow_cold: bool,
+    ) -> bool {
+        let target = if allow_cold {
+            ThumbRequestState::VisibleCold
+        } else {
+            ThumbRequestState::VisibleCacheOnly
+        };
+        if requested.get(&key).copied() >= Some(target) {
             return false;
         }
-        requested.insert(key, ThumbPriority::Visible);
+        requested.insert(key, target);
         true
     }
 
     #[inline]
-    fn claim_overscan_key(requested: &mut HashMap<u128, ThumbPriority>, key: u128) -> bool {
+    fn claim_overscan_key(requested: &mut HashMap<u128, ThumbRequestState>, key: u128) -> bool {
         if requested.contains_key(&key) {
             return false;
         }
-        requested.insert(key, ThumbPriority::Overscan);
+        requested.insert(key, ThumbRequestState::Overscan);
         true
     }
 
     #[inline]
-    fn is_requested_visible(&self, key: u128) -> bool {
-        self.requested_thumbs.get(&key).copied() == Some(ThumbPriority::Visible)
+    fn is_requested_visible_cold(&self, key: u128) -> bool {
+        self.requested_thumbs.get(&key).copied() == Some(ThumbRequestState::VisibleCold)
+    }
+
+    /// Registra una fila que Slint acaba de pedir en `Model::row_data()`, manteniendo
+    /// una ventana visible anclada a las filas reales en pantalla (sin desfase de `ListView`).
+    fn note_materialized_row(&mut self, row: usize) -> bool {
+        let len = self.layout.rows.len();
+        if len == 0 || row >= len {
+            return false;
+        }
+        let next = match self.observed_vis_range {
+            None => {
+                let hi = self.layout.row_span_down_from(row, self.viewport_h);
+                (row, hi)
+            }
+            Some((lo, hi)) => {
+                let max_gap = (hi.saturating_sub(lo) + 4).max(8);
+                if row + max_gap < lo || row > hi + max_gap || row < lo {
+                    let new_hi = self.layout.row_span_down_from(row, self.viewport_h);
+                    (row, new_hi)
+                } else if row > hi {
+                    let new_lo = self.layout.row_span_up_from(row, self.viewport_h);
+                    (new_lo, row)
+                } else {
+                    return false;
+                }
+            }
+        };
+        let changed = self.observed_vis_range != Some(next);
+        self.observed_vis_range = Some(next);
+        changed
+    }
+
+    /// Rango visible real `[first, last]` (con margen de ±1 fila): prioriza la ventana
+    /// observada directamente desde Slint y solo usa `scroll_y` si aún no hay filas observadas.
+    fn current_visible_row_range(&self) -> (usize, usize) {
+        let len = self.layout.rows.len();
+        if len == 0 {
+            return (0, 0);
+        }
+        if let Some((lo, hi)) = self.observed_vis_range {
+            let max_row = len - 1;
+            let c_lo = lo.min(max_row);
+            let c_hi = hi.min(max_row).max(c_lo);
+            return (c_lo.saturating_sub(1), (c_hi + 1).min(max_row));
+        }
+        self.layout
+            .visible_row_range(self.scroll_y, self.viewport_h)
+    }
+
+    fn prune_active_row_models(&mut self, keep_row: Option<usize>) {
+        if self.layout.rows.is_empty() {
+            self.active_row_models.clear();
+            return;
+        }
+        let (vis_first, vis_last) = self.current_visible_row_range();
+        let lo = vis_first.saturating_sub(ACTIVE_ROW_MODEL_KEEP_MARGIN);
+        let hi = vis_last.saturating_add(ACTIVE_ROW_MODEL_KEEP_MARGIN);
+        let keep_window = keep_row.map(|kr| {
+            (
+                kr.saturating_sub(ACTIVE_ROW_MODEL_KEEP_MARGIN),
+                kr.saturating_add(ACTIVE_ROW_MODEL_KEEP_MARGIN),
+            )
+        });
+        self.active_row_models.retain(|&r, _| {
+            (r >= lo && r <= hi) || keep_window.is_some_and(|(klo, khi)| r >= klo && r <= khi)
+        });
+    }
+
+    /// Vacía `pending_row_thumbs` en un solo lote deduplicado, filtrando ítems ya cancelados
+    /// y ajustando el nivel `VisibleCacheOnly`/`VisibleCold` al estado actual de `fast_scrolling`.
+    fn drain_pending_row_thumbs(&mut self) -> (u64, bool, Vec<ThumbBatchItem>) {
+        self.row_dispatch_scheduled = false;
+        let raw = std::mem::take(&mut self.pending_row_thumbs);
+        let gen_id = self.generation;
+        let allow_cold = !self.fast_scrolling;
+        if raw.is_empty() {
+            return (gen_id, allow_cold, Vec::new());
+        }
+
+        let target_state = if allow_cold {
+            ThumbRequestState::VisibleCold
+        } else {
+            ThumbRequestState::VisibleCacheOnly
+        };
+        let mut seen = HashSet::with_capacity(raw.len());
+        let mut batch = Vec::with_capacity(raw.len());
+        for item in raw {
+            if item.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                if !self.extra_requested_thumbs.contains(&item.key) {
+                    self.requested_thumbs.remove(&item.key);
+                }
+                if let Some(waiters) = self.thumb_waiters.get(&item.key) {
+                    for &(r, _) in waiters {
+                        if self.active_row_models.contains_key(&r) {
+                            self.stale_rows.insert(r);
+                        }
+                    }
+                }
+                continue;
+            }
+            if seen.insert(item.key) {
+                let entry = self
+                    .requested_thumbs
+                    .entry(item.key)
+                    .or_insert(target_state);
+                if allow_cold || *entry != ThumbRequestState::VisibleCold {
+                    *entry = target_state;
+                }
+                batch.push(item);
+            }
+        }
+        (gen_id, allow_cold, batch)
     }
 
     fn new(
@@ -669,6 +799,7 @@ impl GridState {
             thumb_max_size: initial_thumb_size,
             viewport_h: 800.0,
             scroll_y: 0.0,
+            observed_vis_range: None,
             kinematics: ScrollKinematics::new(),
             last_scroll_time: Instant::now(),
             fast_scrolling: false,
@@ -690,6 +821,8 @@ impl GridState {
             extra_requested_thumbs: HashSet::new(),
             thumb_waiters: HashMap::new(),
             active_row_models: HashMap::new(),
+            pending_row_thumbs: Vec::with_capacity(48),
+            row_dispatch_scheduled: false,
         }
     }
 
@@ -762,8 +895,12 @@ impl GridState {
     }
 
     fn rebuild_row_plan(&mut self) {
+        self.observed_vis_range = None;
+        self.requested_thumbs.clear();
         self.thumb_waiters.clear();
         self.active_row_models.clear();
+        self.pending_row_thumbs.clear();
+        self.row_dispatch_scheduled = false;
         let is_timeline = self.query.view_mode == ViewMode::Timeline
             && self.query.search_query.trim().is_empty()
             && !self.timeline_buckets.is_empty();
@@ -789,6 +926,8 @@ pub struct VirtualGridModel {
     scroll_settle_timer: Timer,
     stale_retry_timer: Timer,
     overscan_timer: Timer,
+    cache_reconcile_timer: Timer,
+    thumb_flush_timer: Timer,
     rt: tokio::runtime::Handle,
     db: Arc<DbState>,
     thumbs: Arc<ThumbEngine>,
@@ -822,6 +961,8 @@ impl VirtualGridModel {
             scroll_settle_timer: Timer::default(),
             stale_retry_timer: Timer::default(),
             overscan_timer: Timer::default(),
+            cache_reconcile_timer: Timer::default(),
+            thumb_flush_timer: Timer::default(),
             rt,
             db,
             thumbs,
@@ -842,7 +983,7 @@ impl VirtualGridModel {
             return false;
         }
         let max_row = st.layout.rows.len() - 1;
-        let (vis_first, vis_last) = st.layout.visible_row_range(st.scroll_y, st.viewport_h);
+        let (vis_first, vis_last) = st.current_visible_row_range();
         let (lo_u, hi_u) = asymmetric_alive_bounds(
             vis_first,
             vis_last,
@@ -876,8 +1017,17 @@ impl VirtualGridModel {
         )
     }
 
+    /// Vacía en una sola consulta `rarray` las miniaturas acumuladas durante el pase síncrono
+    /// de `Model::row_data()` del frame actual.
+    pub(super) fn flush_pending_row_thumbs(&self) {
+        let (gen_id, allow_cold, batch) = self.inner.borrow_mut().drain_pending_row_thumbs();
+        if !batch.is_empty() {
+            self.request_thumb_batch(gen_id, batch, allow_cold);
+        }
+    }
+
     fn schedule_overscan_prefetch(&self, delay_ms: u64) {
-        if self.thumbs.pending_visible_count() > 0 {
+        if self.thumbs.pending_visible_fast_count() > 0 {
             return;
         }
         {
@@ -901,8 +1051,66 @@ impl VirtualGridModel {
         );
     }
 
+    fn schedule_cache_reconcile(&self) {
+        if self.cache_reconcile_timer.running() {
+            return;
+        }
+        {
+            let st = self.inner.borrow();
+            if st.fast_scrolling || st.programmatic_scroll || st.layout.rows.is_empty() {
+                return;
+            }
+        }
+        let weak = self.self_weak.clone();
+        self.cache_reconcile_timer.start(
+            TimerMode::SingleShot,
+            Duration::from_millis(thumb_cache_loader::RECONCILE_INTERVAL_MS),
+            move || {
+                if let Some(grid) = weak.upgrade() {
+                    grid.reconcile_cache_window();
+                }
+            },
+        );
+    }
+
+    fn reconcile_cache_window(&self) {
+        self.flush_completed_thumbs();
+
+        {
+            let mut st = self.inner.borrow_mut();
+            if st.fast_scrolling || st.programmatic_scroll || st.layout.rows.is_empty() {
+                return;
+            }
+            let max_row = st.layout.rows.len() - 1;
+            let (vis_first, vis_last) = st.current_visible_row_range();
+            let mut window_rows: HashSet<usize> = (vis_first..=vis_last.min(max_row)).collect();
+            window_rows.extend(compute_overscan_rows(
+                vis_first,
+                vis_last,
+                max_row,
+                st.kinematics.motion_dir(),
+            ));
+
+            let orphaned = thumb_cache_loader::orphaned_requests(
+                st.requested_thumbs.keys().copied(),
+                &st.thumb_waiters,
+                &window_rows,
+                |key| st.ui_thumbs.contains(key),
+                |key| self.thumbs.is_in_flight(key),
+                |key| self.ui_batcher.has_pending_key(key),
+            );
+            for key in &orphaned {
+                st.requested_thumbs.remove(key);
+            }
+        }
+
+        self.settle_visible_rows_inner(false);
+        self.run_overscan_prefetch();
+        self.schedule_cache_reconcile();
+    }
+
     fn run_overscan_prefetch(&self) {
-        if self.thumbs.pending_visible_count() > 0 {
+        if self.thumbs.pending_visible_fast_count() > 0 {
             return;
         }
         let (pages_to_fetch, thumbs_to_fetch, gen_id): (
@@ -915,7 +1123,7 @@ impl VirtualGridModel {
                 return;
             }
             let max_row = st.layout.rows.len() - 1;
-            let (vis_first, vis_last) = st.layout.visible_row_range(st.scroll_y, st.viewport_h);
+            let (vis_first, vis_last) = st.current_visible_row_range();
             let motion_dir = st.kinematics.motion_dir();
             let overscan_rows = compute_overscan_rows(vis_first, vis_last, max_row, motion_dir);
             if overscan_rows.is_empty() {
@@ -1045,9 +1253,10 @@ impl VirtualGridModel {
         for (page, rowids) in pages_to_fetch {
             self.request_page_bg(page, gen_id, rowids);
         }
-        if !thumbs_to_fetch.is_empty() && self.thumbs.pending_visible_count() == 0 {
+        if !thumbs_to_fetch.is_empty() {
             self.request_thumb_batch(gen_id, thumbs_to_fetch, true);
         }
+        self.schedule_cache_reconcile();
     }
 
     pub fn set_hooks(&self, hooks: GridUiHooks) {
@@ -1065,51 +1274,66 @@ impl VirtualGridModel {
     pub(super) fn set_thumb_max_size(&self, size: u32) {
         self.stale_retry_timer.stop();
         self.overscan_timer.stop();
+        self.cache_reconcile_timer.stop();
         let next_gen = {
             let mut st = self.inner.borrow_mut();
             st.generation = st.generation.wrapping_add(1);
             self.active_gen.store(st.generation, Ordering::Release);
             st.thumb_max_size = size;
+            st.observed_vis_range = None;
             st.ui_thumbs.reset_for_thumb_size(size);
             st.requested_thumbs.clear();
             st.extra_requested_thumbs.clear();
             st.thumb_waiters.clear();
             st.active_row_models.clear();
+            st.pending_row_thumbs.clear();
+            st.row_dispatch_scheduled = false;
             st.stale_rows.clear();
             st.failed_thumbs.clear();
             st.fast_scrolling = false;
+            Self::sync_viewport(&st, &self.viewport);
             st.generation
         };
         self.ui_batcher.retain_gen(next_gen);
         self.viewport.invalidate_overscan();
         self.thumbs.purge_stale_waiters();
         self.notify.reset();
+        self.schedule_cache_reconcile();
     }
 
     pub(super) fn clear_ui_thumbs(&self) {
         self.stale_retry_timer.stop();
         self.overscan_timer.stop();
+        self.cache_reconcile_timer.stop();
         let next_gen = {
             let mut st = self.inner.borrow_mut();
             st.generation = st.generation.wrapping_add(1);
             self.active_gen.store(st.generation, Ordering::Release);
+            st.observed_vis_range = None;
             st.ui_thumbs.clear();
             st.requested_thumbs.clear();
             st.extra_requested_thumbs.clear();
             st.thumb_waiters.clear();
             st.active_row_models.clear();
+            st.pending_row_thumbs.clear();
+            st.row_dispatch_scheduled = false;
             st.stale_rows.clear();
             st.failed_thumbs.clear();
             st.fast_scrolling = false;
+            Self::sync_viewport(&st, &self.viewport);
             st.generation
         };
         self.ui_batcher.retain_gen(next_gen);
         self.viewport.invalidate_overscan();
         self.thumbs.purge_stale_waiters();
         self.notify.reset();
+        self.schedule_cache_reconcile();
     }
 
-    pub(super) fn lookup_or_request_extra_thumb(&self, entry: &MediaEntry) -> (Option<Image>, u128) {
+    pub(super) fn lookup_or_request_extra_thumb(
+        &self,
+        entry: &MediaEntry,
+    ) -> (Option<Image>, u128) {
         let (img_opt, key, bg_req) = {
             let mut st = self.inner.borrow_mut();
             let thumb_size = st.thumb_max_size;
@@ -1119,7 +1343,7 @@ impl VirtualGridModel {
                 (Some(img), key, None)
             } else if !st.failed_thumbs.contains(&key) {
                 st.extra_requested_thumbs.insert(key);
-                if GridState::claim_visible_key(&mut st.requested_thumbs, key) {
+                if GridState::claim_visible_key(&mut st.requested_thumbs, key, true) {
                     let gen_id = st.generation;
                     (
                         None,
@@ -1171,7 +1395,7 @@ impl VirtualGridModel {
                     results.push((Some(img), key));
                 } else if !st.failed_thumbs.contains(&key) {
                     let is_new_extra = st.extra_requested_thumbs.insert(key);
-                    let claimed = GridState::claim_visible_key(&mut st.requested_thumbs, key);
+                    let claimed = GridState::claim_visible_key(&mut st.requested_thumbs, key, true);
                     if (claimed || is_new_extra) && seen_req.insert(key) {
                         reqs.push(ThumbBatchItem {
                             path: entry.path.clone(),
@@ -1251,8 +1475,10 @@ impl VirtualGridModel {
         let mut cell_updates = Vec::new();
         let mut fallback_rows = Vec::new();
         let total = st.total_files;
-        let visible_rows = st.layout.visible_media_rows(st.scroll_y, st.viewport_h);
-        let mut checked_rows = HashSet::with_capacity(st.active_row_models.len() + visible_rows.len());
+        let (vf, vl) = st.current_visible_row_range();
+        let visible_rows = st.layout.visible_media_rows_in_range(vf, vl);
+        let mut checked_rows =
+            HashSet::with_capacity(st.active_row_models.len() + visible_rows.len());
 
         for (&r, model) in &st.active_row_models {
             if let Some(RowPlan::TileRow {
@@ -1376,7 +1602,9 @@ impl VirtualGridModel {
                 .unwrap_or(0)
                 .min(total - 1);
             let row = st.layout.find_media_row(start_idx).unwrap_or(0);
-            let needs_scroll = !st.layout.is_row_fully_visible(row, st.scroll_y, st.viewport_h);
+            let needs_scroll = !st
+                .layout
+                .is_row_fully_visible(row, st.scroll_y, st.viewport_h);
             return Some((start_idx, row, needs_scroll));
         }
 
@@ -1444,7 +1672,12 @@ impl VirtualGridModel {
         Some((new_idx, target_row, needs_scroll))
     }
 
-    pub(super) fn move_focus(&self, current: i32, dx: i32, dy: i32) -> Option<(usize, usize, bool)> {
+    pub(super) fn move_focus(
+        &self,
+        current: i32,
+        dx: i32,
+        dy: i32,
+    ) -> Option<(usize, usize, bool)> {
         let st = self.inner.borrow();
         Self::move_focus_in_state(&st, current, dx, dy)
     }
@@ -1526,7 +1759,8 @@ impl VirtualGridModel {
                     }
                 }
             }
-            for r in st.layout.visible_media_rows(st.scroll_y, st.viewport_h) {
+            let (vf, vl) = st.current_visible_row_range();
+            for r in st.layout.visible_media_rows_in_range(vf, vl) {
                 if !checked.contains(&r) {
                     fallbacks.push(r);
                 }
@@ -1580,12 +1814,7 @@ impl VirtualGridModel {
         });
     }
 
-    fn request_thumb_batch(
-        &self,
-        gen_id: u64,
-        reqs: Vec<ThumbBatchItem>,
-        allow_cold_decode: bool,
-    ) {
+    fn request_thumb_batch(&self, gen_id: u64, reqs: Vec<ThumbBatchItem>, allow_cold_decode: bool) {
         if reqs.is_empty() {
             return;
         }
@@ -1615,8 +1844,73 @@ impl VirtualGridModel {
             .fetch_batch(&self.rt, reqs, allow_cold_decode, cb);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_media_tile_in_place(
+        st: &mut GridState,
+        favs: &HashSet<String>,
+        row: usize,
+        col: usize,
+        idx: usize,
+        entry: &MediaEntry,
+        tile_w: f32,
+        gen_id: u64,
+        cancel_tok: ThumbCancelToken,
+        batch_thumbs: &mut Vec<ThumbBatchItem>,
+        seen_batch_keys: Option<&mut HashSet<u128>>,
+    ) -> TileItem {
+        let thumb_size = st.thumb_max_size;
+        let key = thumb_hash_u128(&entry.path, entry.last_modified, entry.size, thumb_size);
+        let mut has_thumb = false;
+        let mut thumb_failed = false;
+        let mut thumb_img = Image::default();
+
+        if let Some(img) = st.ui_thumbs.get(key) {
+            has_thumb = true;
+            thumb_img = img;
+        } else if st.failed_thumbs.contains(&key) {
+            thumb_failed = true;
+        } else {
+            let waiters = st.thumb_waiters.entry(key).or_default();
+            if !waiters.contains(&(row, col)) {
+                waiters.push((row, col));
+            }
+            let claimed = GridState::claim_visible_key(&mut st.requested_thumbs, key, true);
+            let unique = seen_batch_keys.is_none_or(|s| s.insert(key));
+            if claimed && unique {
+                batch_thumbs.push(ThumbBatchItem {
+                    path: entry.path.clone(),
+                    media_type: entry.media_type.clone(),
+                    max_size: thumb_size,
+                    key,
+                    priority: ThumbPriority::Visible,
+                    cancel: Some(cancel_tok),
+                });
+            }
+        }
+
+        let _ = gen_id;
+        TileItem {
+            kind: 3,
+            media_index: idx as i32,
+            title: SharedString::from(entry.name.as_str()),
+            path: SharedString::from(entry.path.as_str()),
+            badge: SharedString::from(badge_for_entry(entry)),
+            is_video: entry.media_type == "video",
+            is_favorite: favs.contains(&entry.path),
+            is_selected: st.selection.contains(idx, st.total_files),
+            has_thumb,
+            thumb_failed,
+            thumb: thumb_img,
+            tile_w,
+        }
+    }
+
     fn on_page_loaded(&self, gen_id: u64, page: usize, items: Vec<MediaEntry>) {
-        let affected_rows: Vec<usize> = {
+        let (in_place_tiles, fallback_rows, thumbs_to_fetch): (
+            Vec<(Rc<VecModel<TileItem>>, usize, TileItem)>,
+            Vec<usize>,
+            Vec<ThumbBatchItem>,
+        ) = {
             let mut st = self.inner.borrow_mut();
             if st.generation != gen_id {
                 return;
@@ -1624,30 +1918,106 @@ impl VirtualGridModel {
             st.pages.insert(page, items);
             let p_start = page * PAGE_SIZE;
             let p_end = p_start + PAGE_SIZE;
-            let (vis_first, vis_last) = st.layout.visible_row_range(st.scroll_y, st.viewport_h);
+            let (vis_first, vis_last) = st.current_visible_row_range();
             if st.fast_scrolling {
                 for r in st.layout.find_media_rows_in_range(p_start, p_end) {
                     if r >= vis_first && r <= vis_last {
                         st.stale_rows.insert(r);
                     }
                 }
-                Vec::new()
+                (Vec::new(), Vec::new(), Vec::new())
             } else {
                 let lo = vis_first.saturating_sub(2);
                 let hi = vis_last + 2;
-                st.layout
-                    .find_media_rows_in_range(p_start, p_end)
-                    .into_iter()
-                    .filter(|&r| r >= lo && r <= hi)
-                    .collect()
+                let favs_rc = st.favorites.clone();
+                let favs = favs_rc.borrow();
+                let is_justified = st.layout.justified;
+                let default_w = st.layout.card_w;
+                let uniform_w = st.layout.effective_card_w;
+                let rows_in_range = st.layout.find_media_rows_in_range(p_start, p_end);
+
+                let mut tiles_out = Vec::new();
+                let mut fallbacks = Vec::new();
+                let mut batch_thumbs = Vec::new();
+
+                for r in rows_in_range {
+                    if r < lo || r > hi {
+                        continue;
+                    }
+                    let Some(model) = st.active_row_models.get(&r).cloned() else {
+                        fallbacks.push(r);
+                        continue;
+                    };
+                    let Some(RowPlan::TileRow {
+                        folder_count,
+                        media_start,
+                        media_count,
+                        ..
+                    }) = st.layout.rows.get(r)
+                    else {
+                        continue;
+                    };
+                    let (folder_count, media_start, media_count) =
+                        (*folder_count, *media_start, *media_count);
+                    let mut needs_fallback = false;
+
+                    for m_local in 0..media_count {
+                        let idx = media_start + m_local;
+                        if idx < p_start || idx >= p_end {
+                            continue;
+                        }
+                        let col = folder_count + m_local;
+                        let Some(existing) = model.row_data(col) else {
+                            needs_fallback = true;
+                            break;
+                        };
+                        if !existing.path.is_empty() {
+                            continue;
+                        }
+                        let Some(entry) = st.pages.get_item(idx).cloned() else {
+                            continue;
+                        };
+                        let tw = if is_justified {
+                            st.layout.tile_widths.get(idx).copied().unwrap_or(default_w)
+                        } else {
+                            uniform_w
+                        };
+                        let tile = Self::build_media_tile_in_place(
+                            &mut st,
+                            &favs,
+                            r,
+                            col,
+                            idx,
+                            &entry,
+                            tw,
+                            gen_id,
+                            self.viewport_cancel_token(gen_id, r),
+                            &mut batch_thumbs,
+                            None,
+                        );
+                        tiles_out.push((model.clone(), col, tile));
+                    }
+
+                    if needs_fallback {
+                        fallbacks.push(r);
+                    }
+                }
+
+                (tiles_out, fallbacks, batch_thumbs)
             }
         };
 
-        for r in affected_rows {
+        for (model, col, tile) in in_place_tiles {
+            model.set_row_data(col, tile);
+        }
+        if !thumbs_to_fetch.is_empty() {
+            self.request_thumb_batch(gen_id, thumbs_to_fetch, true);
+        }
+        for r in fallback_rows {
             self.notify.row_changed(r);
         }
 
-        if self.thumbs.pending_visible_count() == 0 {
+        if self.thumbs.pending_visible_fast_count() == 0 {
             self.schedule_overscan_prefetch(OVERSCAN_SETTLE_DELAY_MS);
         }
 
@@ -1659,12 +2029,14 @@ impl VirtualGridModel {
         if let Some(cb) = hook {
             cb();
         }
+        self.schedule_cache_reconcile();
     }
 
-    /// Drena en el hilo UI hasta `MAX_UI_THUMBS_PER_FRAME` miniaturas por tick (~10 ms):
-    /// descarta entradas de generaciones obsoletas o fuera de la ventana viva antes de tocar `UiThumbLru`,
-    /// prioriza estrictamente el rango visible (`vis_first..=vis_last`) frente al overscan,
-    /// reencola cualquier excedente para el siguiente tick y agrupa `row_changed` por fila.
+    /// Drena en el hilo UI hasta `MAX_UI_THUMBS_PER_FRAME` miniaturas visibles por tick (~8 ms):
+    /// - Descarta entradas de generaciones obsoletas o fuera de la ventana viva antes de tocar `UiThumbLru`.
+    /// - Inserta `Overscan` puro directo en `UiThumbLru` sin consumir presupuesto de render del frame.
+    /// - Reencola cualquier excedente visible mediante un `Timer` nativo de Slint (sin rebotar a Tokio).
+    /// - Reintenta al instante (0 ms) cualquier `cache_miss` si el scroll ya se asentó.
     pub(super) fn flush_completed_thumbs(&self) {
         let raw_batch = self.ui_batcher.drain();
         if raw_batch.is_empty() {
@@ -1673,10 +2045,18 @@ impl VirtualGridModel {
 
         type RowCellBatch = HashMap<usize, (Rc<VecModel<TileItem>>, Vec<(usize, Option<Image>)>)>;
 
-        let (row_cell_updates, fallback_rows, hook_deliveries, retry_delay_ms, deferred): (
+        let (
+            row_cell_updates,
+            fallback_rows,
+            hook_deliveries,
+            immediate_settle,
+            retry_delay_ms,
+            deferred,
+        ): (
             RowCellBatch,
             BTreeSet<usize>,
             Vec<(u128, Image)>,
+            bool,
             Option<u64>,
             Vec<CompletedThumbEvent>,
         ) = {
@@ -1688,7 +2068,7 @@ impl VirtualGridModel {
             }
 
             let max_row = st.layout.rows.len().saturating_sub(1);
-            let (vis_first, vis_last) = st.layout.visible_row_range(st.scroll_y, st.viewport_h);
+            let (vis_first, vis_last) = st.current_visible_row_range();
             let (alive_lo, alive_hi) = asymmetric_alive_bounds(
                 vis_first,
                 vis_last,
@@ -1704,10 +2084,18 @@ impl VirtualGridModel {
                 |key| {
                     let is_extra = st.extra_requested_thumbs.contains(&key);
                     let waiters = st.thumb_waiters.get(&key).map(Vec::as_slice).unwrap_or(&[]);
-                    if is_extra || waiters.iter().any(|&(r, _)| r >= vis_first && r <= vis_last) {
+                    if is_extra
+                        || waiters.iter().any(|&(r, _)| {
+                            (r >= vis_first && r <= vis_last)
+                                || st.active_row_models.contains_key(&r)
+                        })
+                    {
                         UiThumbBucket::Visible
                     } else if waiters.iter().any(|&(r, _)| {
-                        st.active_row_models.contains_key(&r) || (r >= alive_lo && r <= alive_hi)
+                        (r >= alive_lo && r <= alive_hi)
+                            || !self
+                                .viewport
+                                .is_row_outside(r.min(u32::MAX as usize) as u32)
                     }) {
                         UiThumbBucket::Overscan
                     } else {
@@ -1716,20 +2104,13 @@ impl VirtualGridModel {
                 },
             );
 
-            // Limpiar tracking de miniaturas descartadas fuera de la ventana viva sin subir texturas.
-            for key in batch.discarded_keys {
-                st.requested_thumbs.remove(&key);
-                st.extra_requested_thumbs.remove(&key);
-                st.thumb_waiters.remove(&key);
-                st.failed_thumbs.remove(&key);
-            }
-
             let mut by_row: RowCellBatch = HashMap::new();
             let mut fallbacks: BTreeSet<usize> = BTreeSet::new();
             let mut hooks_out: Vec<(u128, Image)> = Vec::new();
+            let mut needs_immediate_settle = false;
             let mut best_retry_delay: Option<u64> = None;
 
-            for (key, decoded) in batch.ready_ok {
+            for (key, decoded) in batch.ready_visible {
                 st.requested_thumbs.remove(&key);
                 let is_extra = st.extra_requested_thumbs.remove(&key);
                 let waiters = st.thumb_waiters.remove(&key).unwrap_or_default();
@@ -1764,28 +2145,69 @@ impl VirtualGridModel {
                 hooks_out.push((key, img));
             }
 
-            for (key, err) in batch.ready_err {
+            // Overscan puro: inserción directa O(1) en `UiThumbLru` sin repintado de filas activas.
+            for (key, decoded) in batch.ready_overscan_cache {
+                st.requested_thumbs.remove(&key);
+                st.extra_requested_thumbs.remove(&key);
+                st.thumb_waiters.remove(&key);
+                st.failed_thumbs.remove(&key);
+
+                let img = decoded_to_slint_image(&decoded);
+                st.ui_thumbs.insert(key, img.clone());
+                hooks_out.push((key, img));
+            }
+
+            for (key, decoded) in batch.ready_outside_cache {
                 st.requested_thumbs.remove(&key);
                 st.extra_requested_thumbs.remove(&key);
                 let waiters = st.thumb_waiters.remove(&key).unwrap_or_default();
+                st.failed_thumbs.remove(&key);
+
+                let img = decoded_to_slint_image(&decoded);
+                st.ui_thumbs.insert(key, img);
+                for (row, _) in waiters {
+                    if !st.active_row_models.contains_key(&row) {
+                        fallbacks.insert(row);
+                    }
+                }
+            }
+
+            for (key, err) in batch.ready_err {
                 let is_cache_miss = err == "cache_miss";
+                // Si la clave ya fue promovida a `VisibleCold` (p. ej. al asentarse el scroll),
+                // ignorar el `cache_miss` rezagado del probe solo-caché anterior.
+                if is_cache_miss
+                    && st.requested_thumbs.get(&key).copied()
+                        == Some(ThumbRequestState::VisibleCold)
+                {
+                    continue;
+                }
+
+                st.requested_thumbs.remove(&key);
+                st.extra_requested_thumbs.remove(&key);
+                let waiters = st.thumb_waiters.remove(&key).unwrap_or_default();
                 let is_retryable = err == "stale" || is_cache_miss;
                 if is_retryable {
-                    for (r, _) in waiters {
-                        if r >= vis_first && r <= vis_last {
+                    let mut kept_waiters = Vec::new();
+                    for (r, col) in waiters {
+                        if (r >= vis_first && r <= vis_last)
+                            || st.active_row_models.contains_key(&r)
+                        {
                             st.stale_rows.insert(r);
+                            kept_waiters.push((r, col));
                         }
                     }
+                    if !kept_waiters.is_empty() {
+                        st.thumb_waiters.insert(key, kept_waiters);
+                    }
                     if !st.fast_scrolling && !st.stale_rows.is_empty() {
-                        let delay = if is_cache_miss {
-                            Some(CACHE_MISS_RETRY_MS)
+                        if is_cache_miss {
+                            needs_immediate_settle = true;
                         } else if !self.stale_retry_timer.running() {
-                            Some(STALE_RETRY_MS)
-                        } else {
-                            None
-                        };
-                        if let Some(d) = delay {
-                            best_retry_delay = Some(best_retry_delay.map_or(d, |cur| cur.min(d)));
+                            best_retry_delay = Some(
+                                best_retry_delay
+                                    .map_or(STALE_RETRY_MS, |cur| cur.min(STALE_RETRY_MS)),
+                            );
                         }
                     }
                 } else {
@@ -1804,19 +2226,25 @@ impl VirtualGridModel {
                 }
             }
 
-            (by_row, fallbacks, hooks_out, best_retry_delay, batch.deferred)
+            (
+                by_row,
+                fallbacks,
+                hooks_out,
+                needs_immediate_settle,
+                best_retry_delay,
+                batch.deferred,
+            )
         };
 
         if let Some(delay) = self.ui_batcher.requeue_front(deferred) {
-            if delay.is_zero() {
-                run_on_ui(|ctrl| ctrl.grid.flush_completed_thumbs());
-            } else {
-                let rt_handle = self.rt.clone();
-                rt_handle.spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    run_on_ui(|ctrl| ctrl.grid.flush_completed_thumbs());
+            let wait = delay.max(Duration::from_millis(1));
+            let weak = self.self_weak.clone();
+            self.thumb_flush_timer
+                .start(TimerMode::SingleShot, wait, move || {
+                    if let Some(grid) = weak.upgrade() {
+                        grid.flush_completed_thumbs();
+                    }
                 });
-            }
         }
 
         for (_, (model, cells)) in row_cell_updates {
@@ -1843,7 +2271,10 @@ impl VirtualGridModel {
             self.notify.row_changed(r);
         }
 
-        if let Some(delay_ms) = retry_delay_ms {
+        if immediate_settle {
+            self.stale_retry_timer.stop();
+            self.settle_visible_rows();
+        } else if let Some(delay_ms) = retry_delay_ms {
             let weak = self.self_weak.clone();
             self.stale_retry_timer.start(
                 TimerMode::SingleShot,
@@ -1854,7 +2285,7 @@ impl VirtualGridModel {
                     }
                 },
             );
-        } else if self.thumbs.pending_visible_count() == 0 {
+        } else if self.thumbs.pending_visible_fast_count() == 0 {
             self.schedule_overscan_prefetch(OVERSCAN_SETTLE_DELAY_MS);
         }
 
@@ -1874,7 +2305,14 @@ impl VirtualGridModel {
 
     pub(super) fn on_gallery_scrolled(&self, y: f32) -> Option<Vec<TimelineYearJump>> {
         self.activity.mark_scroll_activity();
-        let (should_schedule, viewport_changed, cancel_overscan, exited_fast_scroll, smooth_scrolling, updated_years) = {
+        let (
+            should_schedule,
+            viewport_changed,
+            cancel_overscan,
+            exited_fast_scroll,
+            smooth_scrolling,
+            updated_years,
+        ) = {
             let mut st = self.inner.borrow_mut();
             let now = Instant::now();
             if st.programmatic_scroll {
@@ -1890,22 +2328,36 @@ impl VirtualGridModel {
             st.scroll_y = y;
             st.last_scroll_time = now;
 
-            let (vis_first, vis_last) = st.layout.visible_row_range(st.scroll_y, st.viewport_h);
+            if (-y) <= 2.0 && !st.layout.rows.is_empty() {
+                let top_hi = st.layout.row_span_down_from(0, st.viewport_h);
+                st.observed_vis_range = Some((0, top_hi));
+            }
+
+            let (vis_first, vis_last) = st.current_visible_row_range();
             let was_fast = st.fast_scrolling;
             let vp_h = st.viewport_h;
-            let (next_fast, kin_upd) = st.kinematics.on_scroll(
-                prev_y, y, dt, vis_first, vis_last, vp_h, was_fast,
-            );
+            let (next_fast, kin_upd) = st
+                .kinematics
+                .on_scroll(prev_y, y, dt, vis_first, vis_last, vp_h, was_fast);
             st.fast_scrolling = next_fast;
 
             let vp_changed = Self::sync_viewport(&st, &self.viewport);
-            let cancel_ov =
-                next_fast || kin_upd.entered_fast || kin_upd.big_jump || kin_upd.direction_flipped;
+            // Invalidar overscan solo en transiciones reales (no en cada tick de scroll rápido)
+            // para evitar adquirir los mutexes de todos los pools a 60–144 Hz sin necesidad.
+            let cancel_ov = kin_upd.entered_fast || kin_upd.big_jump || kin_upd.direction_flipped;
 
-            let next_yr = st.layout.compute_active_year_idx(st.scroll_y);
+            let next_yr = if let Some((lo, _)) = st.observed_vis_range {
+                st.layout.compute_active_year_for_row(lo)
+            } else {
+                st.layout.compute_active_year_idx(st.scroll_y)
+            };
             let years_out = if next_yr != st.layout.active_year_idx {
-                let sy = st.scroll_y;
-                Some(st.layout.build_year_jump_items(sy))
+                if let Some((lo, _)) = st.observed_vis_range {
+                    Some(st.layout.build_year_jump_items_for_row(lo))
+                } else {
+                    let sy = st.scroll_y;
+                    Some(st.layout.build_year_jump_items(sy))
+                }
             } else {
                 None
             };
@@ -1930,7 +2382,7 @@ impl VirtualGridModel {
 
         if exited_fast_scroll {
             self.settle_visible_rows();
-        } else if smooth_scrolling && self.thumbs.pending_visible_count() == 0 {
+        } else if smooth_scrolling && self.thumbs.pending_visible_fast_count() == 0 {
             self.schedule_overscan_prefetch(OVERSCAN_SMOOTH_DELAY_MS);
         }
 
@@ -1991,8 +2443,14 @@ impl VirtualGridModel {
             st.scroll_y = actual_y;
             st.last_scroll_time = Instant::now();
             st.fast_scrolling = false;
-            let (vis_first, vis_last) = st.layout.visible_row_range(actual_y, st.viewport_h);
+            st.observed_vis_range = if (-actual_y) <= 2.0 && !st.layout.rows.is_empty() {
+                Some((0, st.layout.row_span_down_from(0, st.viewport_h)))
+            } else {
+                None
+            };
+            let (vis_first, vis_last) = st.current_visible_row_range();
             st.kinematics.on_settled(vis_first, vis_last);
+            st.prune_active_row_models(None);
             let changed = Self::sync_viewport(&st, &self.viewport);
             (st.layout.build_year_jump_items(actual_y), changed)
         };
@@ -2014,8 +2472,14 @@ impl VirtualGridModel {
             st.scroll_y = actual_y;
             st.last_scroll_time = Instant::now();
             st.fast_scrolling = false;
-            let (vis_first, vis_last) = st.layout.visible_row_range(actual_y, st.viewport_h);
+            if !st.layout.rows.is_empty() {
+                let clamped = row_idx.min(st.layout.rows.len() - 1);
+                let hi = st.layout.row_span_down_from(clamped, st.viewport_h);
+                st.observed_vis_range = Some((clamped, hi));
+            }
+            let (vis_first, vis_last) = st.current_visible_row_range();
             st.kinematics.on_settled(vis_first, vis_last);
+            st.prune_active_row_models(None);
             let changed = Self::sync_viewport(&st, &self.viewport);
             (st.layout.build_year_jump_items_for_row(row_idx), changed)
         };
@@ -2031,7 +2495,10 @@ impl VirtualGridModel {
         let off = (-cur_scroll_y).max(0.0);
         ScrollRestoreTarget {
             y: cur_scroll_y,
-            row_idx: st.layout.row_at_offset(off),
+            row_idx: st
+                .observed_vis_range
+                .map(|(lo, _)| lo)
+                .or_else(|| st.layout.row_at_offset(off)),
         }
     }
 
@@ -2057,7 +2524,12 @@ impl VirtualGridModel {
     }
 
     pub(super) fn settle_visible_rows(&self) {
+        self.settle_visible_rows_inner(true);
+    }
+
+    fn settle_visible_rows_inner(&self, emit_scroll_settled: bool) {
         let (
+            in_place_tiles,
             in_place_hits,
             thumbs_to_fetch,
             fallback_rows,
@@ -2065,6 +2537,7 @@ impl VirtualGridModel {
             gen_id,
             vp_changed,
         ): (
+            Vec<(Rc<VecModel<TileItem>>, usize, TileItem)>,
             Vec<(Rc<VecModel<TileItem>>, usize, Image)>,
             Vec<ThumbBatchItem>,
             Vec<usize>,
@@ -2076,18 +2549,30 @@ impl VirtualGridModel {
             st.fast_scrolling = false;
             if st.layout.rows.is_empty() {
                 st.stale_rows.clear();
+                st.active_row_models.clear();
+                st.pending_row_thumbs.clear();
+                st.row_dispatch_scheduled = false;
                 self.viewport.clear_bounds();
                 self.activity.mark_scroll_settled();
                 return;
             }
-            let (first, last) = st.layout.visible_row_range(st.scroll_y, st.viewport_h);
+            let (first, last) = st.current_visible_row_range();
             st.kinematics.on_settled(first, last);
+            st.prune_active_row_models(None);
             let vp_changed = Self::sync_viewport(&st, &self.viewport);
             let thumb_size = st.thumb_max_size;
             let gen_id = st.generation;
+            let is_justified = st.layout.justified;
+            let default_w = st.layout.card_w;
+            let uniform_w = st.layout.effective_card_w;
+            let favs_rc = st.favorites.clone();
+            let favs = favs_rc.borrow();
 
+            let mut tiles_out = Vec::new();
             let mut hits = Vec::new();
-            let mut batch_thumbs = Vec::new();
+            let (_, _, mut batch_thumbs) = st.drain_pending_row_thumbs();
+            let mut seen_batch_keys: HashSet<u128> =
+                batch_thumbs.iter().map(|item| item.key).collect();
             let mut fallbacks = Vec::new();
             let mut missing_pages: Vec<(usize, Vec<i64>)> = Vec::new();
 
@@ -2143,7 +2628,11 @@ impl VirtualGridModel {
                                         if !waiters.contains(&(r, col)) {
                                             waiters.push((r, col));
                                         }
-                                        if GridState::claim_visible_key(&mut st.requested_thumbs, k)
+                                        if GridState::claim_visible_key(
+                                            &mut st.requested_thumbs,
+                                            k,
+                                            true,
+                                        ) && seen_batch_keys.insert(k)
                                         {
                                             batch_thumbs.push(ThumbBatchItem {
                                                 path,
@@ -2151,9 +2640,7 @@ impl VirtualGridModel {
                                                 max_size: thumb_size,
                                                 key: k,
                                                 priority: ThumbPriority::Visible,
-                                                cancel: Some(
-                                                    self.viewport_cancel_token(gen_id, r),
-                                                ),
+                                                cancel: Some(self.viewport_cancel_token(gen_id, r)),
                                             });
                                         }
                                     }
@@ -2166,13 +2653,35 @@ impl VirtualGridModel {
                                     if let Some(entry) = st.pages.get_item_touch(idx) {
                                         match model.row_data(col) {
                                             Some(it) if it.path.is_empty() => {
-                                                needs_full_rebuild = true;
-                                                break;
+                                                let tw = if is_justified {
+                                                    st.layout
+                                                        .tile_widths
+                                                        .get(idx)
+                                                        .copied()
+                                                        .unwrap_or(default_w)
+                                                } else {
+                                                    uniform_w
+                                                };
+                                                let tile = Self::build_media_tile_in_place(
+                                                    &mut st,
+                                                    &favs,
+                                                    r,
+                                                    col,
+                                                    idx,
+                                                    &entry,
+                                                    tw,
+                                                    gen_id,
+                                                    self.viewport_cancel_token(gen_id, r),
+                                                    &mut batch_thumbs,
+                                                    Some(&mut seen_batch_keys),
+                                                );
+                                                tiles_out.push((model.clone(), col, tile));
+                                                continue;
                                             }
                                             Some(it) if it.has_thumb => continue,
                                             None => {
                                                 needs_full_rebuild = true;
-                                                break;
+                                                continue;
                                             }
                                             Some(_) => {}
                                         }
@@ -2192,7 +2701,9 @@ impl VirtualGridModel {
                                             if GridState::claim_visible_key(
                                                 &mut st.requested_thumbs,
                                                 k,
-                                            ) {
+                                                true,
+                                            ) && seen_batch_keys.insert(k)
+                                            {
                                                 batch_thumbs.push(ThumbBatchItem {
                                                     path: entry.path.clone(),
                                                     media_type: entry.media_type.clone(),
@@ -2237,7 +2748,7 @@ impl VirtualGridModel {
                                             thumb_size,
                                         );
                                         if !st.ui_thumbs.contains(k)
-                                            && !st.is_requested_visible(k)
+                                            && !st.is_requested_visible_cold(k)
                                             && !st.failed_thumbs.contains(&k)
                                         {
                                             needs_load = true;
@@ -2257,7 +2768,7 @@ impl VirtualGridModel {
                                                 thumb_size,
                                             );
                                             if !st.ui_thumbs.contains(k)
-                                                && !st.is_requested_visible(k)
+                                                && !st.is_requested_visible_cold(k)
                                                 && !st.failed_thumbs.contains(&k)
                                             {
                                                 needs_load = true;
@@ -2289,11 +2800,22 @@ impl VirtualGridModel {
             }
 
             st.stale_rows.retain(|&r| r >= first && r <= last);
-            (hits, batch_thumbs, fallbacks, missing_pages, gen_id, vp_changed)
+            (
+                tiles_out,
+                hits,
+                batch_thumbs,
+                fallbacks,
+                missing_pages,
+                gen_id,
+                vp_changed,
+            )
         };
 
         if vp_changed {
             self.thumbs.purge_stale_waiters();
+        }
+        for (model, col, tile) in in_place_tiles {
+            model.set_row_data(col, tile);
         }
         for (model, col, img) in in_place_hits {
             if let Some(mut item) = model.row_data(col)
@@ -2315,25 +2837,36 @@ impl VirtualGridModel {
             self.notify.row_changed(r);
         }
 
-        self.activity.mark_scroll_settled();
-        if self.thumbs.pending_visible_count() == 0 {
+        if emit_scroll_settled {
+            self.activity.mark_scroll_settled();
+        }
+        if self.thumbs.pending_visible_fast_count() == 0 {
             self.schedule_overscan_prefetch(OVERSCAN_SETTLE_DELAY_MS);
         }
 
-        let hook = self
-            .hooks
-            .borrow()
-            .as_ref()
-            .map(|h| h.on_scroll_settled.clone());
-        if let Some(cb) = hook {
-            cb();
+        if emit_scroll_settled {
+            let hook = self
+                .hooks
+                .borrow()
+                .as_ref()
+                .map(|h| h.on_scroll_settled.clone());
+            if let Some(cb) = hook {
+                cb();
+            }
         }
+        self.schedule_cache_reconcile();
     }
 
     pub(super) fn set_viewport_h(&self, h: f32) {
         let vp_changed = {
             let mut st = self.inner.borrow_mut();
             st.viewport_h = h.max(200.0);
+            if let Some((lo, _)) = st.observed_vis_range
+                && !st.layout.rows.is_empty()
+            {
+                let hi = st.layout.row_span_down_from(lo, st.viewport_h);
+                st.observed_vis_range = Some((lo, hi));
+            }
             Self::sync_viewport(&st, &self.viewport)
         };
         if vp_changed {
@@ -2352,6 +2885,7 @@ impl VirtualGridModel {
         self.stale_retry_timer.stop();
         self.scroll_settle_timer.stop();
         self.overscan_timer.stop();
+        self.cache_reconcile_timer.stop();
         let (restored, years) = {
             let mut st = self.inner.borrow_mut();
             let old_offset = if preserve_scroll {
@@ -2435,6 +2969,7 @@ impl VirtualGridModel {
         self.viewport.invalidate_overscan();
         self.thumbs.purge_stale_waiters();
         self.notify.reset();
+        self.schedule_cache_reconcile();
         (restored, years)
     }
 
@@ -2523,7 +3058,8 @@ impl VirtualGridModel {
                 }
             }
 
-            for r in st.layout.visible_media_rows(st.scroll_y, st.viewport_h) {
+            let (vf, vl) = st.current_visible_row_range();
+            for r in st.layout.visible_media_rows_in_range(vf, vl) {
                 if checked.contains(&r) {
                     continue;
                 }
@@ -2602,9 +3138,9 @@ impl Model for VirtualGridModel {
 
     fn row_data(&self, row: usize) -> Option<Self::Data> {
         let mut pages_to_fetch: Vec<(usize, u64, Vec<i64>)> = Vec::new();
-        let mut thumbs_to_fetch: Vec<ThumbBatchItem> = Vec::new();
+        let mut schedule_row_dispatch = false;
 
-        let (result, gen_id_out, allow_cold_decode) = {
+        let result = {
             let mut st_guard = self.inner.borrow_mut();
             let st = &mut *st_guard;
             let gen_id = st.generation;
@@ -2615,20 +3151,17 @@ impl Model for VirtualGridModel {
             let programmatic = st.programmatic_scroll;
             let allow_cold_decode = !st.fast_scrolling;
 
-            // Si Slint materializa una fila justo antes de disparar `changed list-scroll-y`,
-            // recentrar temporalmente la ventana para no cancelar falsamente la fila actual.
-            if !is_offscreen_row0_probe
-                && !programmatic
-                && !st.layout.rows.is_empty()
-                && self.viewport.is_row_outside(row.min(u32::MAX as usize) as u32)
-            {
-                let max_row = st.layout.rows.len() - 1;
-                let (vis_first, vis_last) = st.layout.visible_row_range(st.scroll_y, st.viewport_h);
-                let span = vis_last.saturating_sub(vis_first).max(8) + FAST_ALIVE_ROW_MARGIN;
-                let lo = row.saturating_sub(span).min(u32::MAX as usize) as u32;
-                let hi = (row + span).min(max_row).min(u32::MAX as usize) as u32;
-                let center = row.min(u32::MAX as usize) as u32;
-                self.viewport.update(lo, hi, center);
+            // Anclar el rango visible real a las filas que Slint materializa (evita desfases
+            // acumulados entre el estimado de `ListView` y `layout.rs` al usar la barra de scroll).
+            if !is_offscreen_row0_probe && !programmatic && !st.layout.rows.is_empty() {
+                let range_changed = st.note_materialized_row(row);
+                if range_changed
+                    || self
+                        .viewport
+                        .is_row_outside(row.min(u32::MAX as usize) as u32)
+                {
+                    Self::sync_viewport(st, &self.viewport);
+                }
             }
 
             let plan = st.layout.rows.get(row)?;
@@ -2654,6 +3187,7 @@ impl Model for VirtualGridModel {
                     let row_h = *row_h;
                     let uniform_w = st.layout.effective_card_w;
                     let mut tiles = Vec::with_capacity(folder_count + media_count);
+                    let mut added_thumbs = false;
 
                     if folder_count > 0 {
                         let f_end = (folder_start + folder_count).min(st.folders.len());
@@ -2692,8 +3226,12 @@ impl Model for VirtualGridModel {
                                     if !waiters.contains(&(row, col_idx)) {
                                         waiters.push((row, col_idx));
                                     }
-                                    if GridState::claim_visible_key(&mut st.requested_thumbs, key) {
-                                        thumbs_to_fetch.push(ThumbBatchItem {
+                                    if GridState::claim_visible_key(
+                                        &mut st.requested_thumbs,
+                                        key,
+                                        allow_cold_decode,
+                                    ) {
+                                        st.pending_row_thumbs.push(ThumbBatchItem {
                                             path: cover.path.clone(),
                                             media_type: cover.media_type.clone(),
                                             max_size: thumb_size,
@@ -2701,6 +3239,7 @@ impl Model for VirtualGridModel {
                                             priority: ThumbPriority::Visible,
                                             cancel: Some(self.viewport_cancel_token(gen_id, row)),
                                         });
+                                        added_thumbs = true;
                                     }
                                 }
                             }
@@ -2727,11 +3266,7 @@ impl Model for VirtualGridModel {
                         for idx in media_start..(media_start + media_count) {
                             let page = idx / PAGE_SIZE;
                             let tw = if is_justified {
-                                st.layout
-                                    .tile_widths
-                                    .get(idx)
-                                    .copied()
-                                    .unwrap_or(default_w)
+                                st.layout.tile_widths.get(idx).copied().unwrap_or(default_w)
                             } else {
                                 uniform_w
                             };
@@ -2761,8 +3296,12 @@ impl Model for VirtualGridModel {
                                     if !waiters.contains(&(row, col_idx)) {
                                         waiters.push((row, col_idx));
                                     }
-                                    if GridState::claim_visible_key(&mut st.requested_thumbs, key) {
-                                        thumbs_to_fetch.push(ThumbBatchItem {
+                                    if GridState::claim_visible_key(
+                                        &mut st.requested_thumbs,
+                                        key,
+                                        allow_cold_decode,
+                                    ) {
+                                        st.pending_row_thumbs.push(ThumbBatchItem {
                                             path: entry.path.clone(),
                                             media_type: entry.media_type.clone(),
                                             max_size: thumb_size,
@@ -2770,6 +3309,7 @@ impl Model for VirtualGridModel {
                                             priority: ThumbPriority::Visible,
                                             cancel: Some(self.viewport_cancel_token(gen_id, row)),
                                         });
+                                        added_thumbs = true;
                                     }
                                 }
 
@@ -2830,15 +3370,15 @@ impl Model for VirtualGridModel {
                         }
                     }
 
+                    if added_thumbs && !st.row_dispatch_scheduled {
+                        st.row_dispatch_scheduled = true;
+                        schedule_row_dispatch = true;
+                    }
+
                     let vec_model = Rc::new(VecModel::from(tiles));
                     st.active_row_models.insert(row, vec_model.clone());
-                    if st.active_row_models.len() > 112 {
-                        let (vis_first, vis_last) =
-                            st.layout.visible_row_range(st.scroll_y, st.viewport_h);
-                        let lo = vis_first.saturating_sub(24);
-                        let hi = vis_last + 24;
-                        st.active_row_models
-                            .retain(|&r, _| r == row || (r >= lo && r <= hi));
+                    if st.active_row_models.len() > ACTIVE_ROW_MODEL_PRUNE_THRESHOLD {
+                        st.prune_active_row_models(Some(row));
                     }
 
                     GalleryRow {
@@ -2850,14 +3390,14 @@ impl Model for VirtualGridModel {
                     }
                 }
             };
-            (row_out, gen_id, allow_cold_decode)
+            row_out
         };
 
         for (page, g, ids) in pages_to_fetch {
             self.request_page_bg(page, g, ids);
         }
-        if !thumbs_to_fetch.is_empty() {
-            self.request_thumb_batch(gen_id_out, thumbs_to_fetch, allow_cold_decode);
+        if schedule_row_dispatch {
+            run_on_ui(|ctrl| ctrl.grid.flush_pending_row_thumbs());
         }
 
         Some(result)
@@ -3013,14 +3553,46 @@ mod tests {
         let mut scheduled_count = 0usize;
         let mut scheduled_delay = Duration::ZERO;
         let burst = vec![
-            CompletedThumbEvent { gen_id: 4, key: 99, result: Ok(999) }, // generación obsoleta
-            CompletedThumbEvent { gen_id: 5, key: 10, result: Err("stale".into()) },
-            CompletedThumbEvent { gen_id: 5, key: 10, result: Ok(10) }, // prevalece Ok sobre Err
-            CompletedThumbEvent { gen_id: 5, key: 11, result: Ok(11) },
-            CompletedThumbEvent { gen_id: 5, key: 12, result: Ok(12) },
-            CompletedThumbEvent { gen_id: 5, key: 13, result: Ok(13) },
-            CompletedThumbEvent { gen_id: 5, key: 14, result: Ok(14) }, // fuera de ventana viva
-            CompletedThumbEvent { gen_id: 3, key: 88, result: Ok(888) }, // generación obsoleta
+            CompletedThumbEvent {
+                gen_id: 4,
+                key: 99,
+                result: Ok(999),
+            }, // generación obsoleta
+            CompletedThumbEvent {
+                gen_id: 5,
+                key: 10,
+                result: Err("stale".into()),
+            },
+            CompletedThumbEvent {
+                gen_id: 5,
+                key: 10,
+                result: Ok(10),
+            }, // prevalece Ok sobre Err
+            CompletedThumbEvent {
+                gen_id: 5,
+                key: 11,
+                result: Ok(11),
+            },
+            CompletedThumbEvent {
+                gen_id: 5,
+                key: 12,
+                result: Ok(12),
+            },
+            CompletedThumbEvent {
+                gen_id: 5,
+                key: 13,
+                result: Ok(13),
+            },
+            CompletedThumbEvent {
+                gen_id: 5,
+                key: 14,
+                result: Ok(14),
+            }, // fuera de ventana viva
+            CompletedThumbEvent {
+                gen_id: 3,
+                key: 88,
+                result: Ok(888),
+            }, // generación obsoleta
         ];
         for ev in burst {
             if let Some(d) = batcher.push(ev) {
@@ -3070,7 +3642,11 @@ mod tests {
                 kept_keys.push(*k);
             }
         }
-        assert_eq!(kept_keys, vec![10, 11, 12, 13], "la fila 90 fuera de ventana debe descartarse");
+        assert_eq!(
+            kept_keys,
+            vec![10, 11, 12, 13],
+            "la fila 90 fuera de ventana debe descartarse"
+        );
         let notified_rows: Vec<usize> = fallback_rows.into_iter().collect();
         assert_eq!(
             notified_rows,
@@ -3079,8 +3655,16 @@ mod tests {
         );
 
         // 5) `retain_gen` descarta entradas de generaciones viejas en cola sin esperar al flush
-        let _ = batcher.push(CompletedThumbEvent { gen_id: 5, key: 1, result: Ok(1) });
-        let _ = batcher.push(CompletedThumbEvent { gen_id: 6, key: 2, result: Ok(2) });
+        let _ = batcher.push(CompletedThumbEvent {
+            gen_id: 5,
+            key: 1,
+            result: Ok(1),
+        });
+        let _ = batcher.push(CompletedThumbEvent {
+            gen_id: 6,
+            key: 2,
+            result: Ok(2),
+        });
         batcher.retain_gen(6);
         let remaining = batcher.drain();
         assert_eq!(remaining.len(), 1);
@@ -3125,16 +3709,48 @@ mod tests {
         // Registrar modelos activos simulando las 2 filas y ejecutar select_all:
         // las carpetas en columnas 0 y 1 de la fila 0 NUNCA deben recibir actualización de selección.
         let row0_model = Rc::new(VecModel::from(vec![
-            TileItem { kind: 2, media_index: -1, ..TileItem::default() },
-            TileItem { kind: 2, media_index: -1, ..TileItem::default() },
-            TileItem { kind: 3, media_index: 0, ..TileItem::default() },
-            TileItem { kind: 3, media_index: 1, ..TileItem::default() },
+            TileItem {
+                kind: 2,
+                media_index: -1,
+                ..TileItem::default()
+            },
+            TileItem {
+                kind: 2,
+                media_index: -1,
+                ..TileItem::default()
+            },
+            TileItem {
+                kind: 3,
+                media_index: 0,
+                ..TileItem::default()
+            },
+            TileItem {
+                kind: 3,
+                media_index: 1,
+                ..TileItem::default()
+            },
         ]));
         let row1_model = Rc::new(VecModel::from(vec![
-            TileItem { kind: 3, media_index: 2, ..TileItem::default() },
-            TileItem { kind: 3, media_index: 3, ..TileItem::default() },
-            TileItem { kind: 3, media_index: 4, ..TileItem::default() },
-            TileItem { kind: 3, media_index: 5, ..TileItem::default() },
+            TileItem {
+                kind: 3,
+                media_index: 2,
+                ..TileItem::default()
+            },
+            TileItem {
+                kind: 3,
+                media_index: 3,
+                ..TileItem::default()
+            },
+            TileItem {
+                kind: 3,
+                media_index: 4,
+                ..TileItem::default()
+            },
+            TileItem {
+                kind: 3,
+                media_index: 5,
+                ..TileItem::default()
+            },
         ]));
         st.active_row_models.insert(0, row0_model.clone());
         st.active_row_models.insert(1, row1_model.clone());
@@ -3153,33 +3769,48 @@ mod tests {
                 col
             })
             .collect();
-        assert_eq!(row0_cols, vec![2, 3], "solo columnas multimedia deben seleccionarse en fila mixta");
+        assert_eq!(
+            row0_cols,
+            vec![2, 3],
+            "solo columnas multimedia deben seleccionarse en fila mixta"
+        );
 
         // Navegación vertical por columna visual:
-        // - Desde M0 (fila 0, col visual 2) hacia abajo -> M4 (fila 1, col visual 2)
-        // - Desde M4 (fila 1, col visual 2) hacia arriba -> M0 (fila 0, col visual 2)
-        // - Desde M2 (fila 1, col visual 0, debajo de F0) hacia arriba -> M0 (primer media en fila 0)
-        // - Desde M5 (fila 1, col visual 3) hacia arriba -> M1 (fila 0, col visual 3)
-        assert_eq!(VirtualGridModel::move_focus_in_state(&st, -1, 0, 1).map(|t| (t.0, t.1)), Some((0, 0)));
-        assert_eq!(VirtualGridModel::move_focus_in_state(&st, 0, 0, 1).map(|t| (t.0, t.1)), Some((4, 1)));
-        assert_eq!(VirtualGridModel::move_focus_in_state(&st, 4, 0, -1).map(|t| (t.0, t.1)), Some((0, 0)));
-        assert_eq!(VirtualGridModel::move_focus_in_state(&st, 2, 0, -1).map(|t| (t.0, t.1)), Some((0, 0)));
-        assert_eq!(VirtualGridModel::move_focus_in_state(&st, 5, 0, -1).map(|t| (t.0, t.1)), Some((1, 0)));
+        assert_eq!(
+            VirtualGridModel::move_focus_in_state(&st, -1, 0, 1).map(|t| (t.0, t.1)),
+            Some((0, 0))
+        );
+        assert_eq!(
+            VirtualGridModel::move_focus_in_state(&st, 0, 0, 1).map(|t| (t.0, t.1)),
+            Some((4, 1))
+        );
+        assert_eq!(
+            VirtualGridModel::move_focus_in_state(&st, 4, 0, -1).map(|t| (t.0, t.1)),
+            Some((0, 0))
+        );
+        assert_eq!(
+            VirtualGridModel::move_focus_in_state(&st, 2, 0, -1).map(|t| (t.0, t.1)),
+            Some((0, 0))
+        );
+        assert_eq!(
+            VirtualGridModel::move_focus_in_state(&st, 5, 0, -1).map(|t| (t.0, t.1)),
+            Some((1, 0))
+        );
     }
 
     #[test]
-    fn ui_thumb_batcher_caps_per_frame_prioritizes_visible_and_defers_overflow() {
+    fn ui_thumb_batcher_caps_visible_per_frame_routes_overscan_to_cache_and_defers_overflow() {
         let batcher = ThumbUiBatcher::<u32>::new(Duration::from_millis(UI_THUMB_BATCH_WINDOW_MS));
 
-        // 15 overscan (claves 100..115) llegan ANTES que 15 visibles (claves 1..16) + 5 descartables (claves 900..905)
-        for k in 100..115u128 {
+        // 12 overscan (100..112) llegan ANTES que 50 visibles (1..51) + 5 descartables (900..905)
+        for k in 100..112u128 {
             let _ = batcher.push(CompletedThumbEvent {
                 gen_id: 7,
                 key: k,
                 result: Ok(k as u32),
             });
         }
-        for k in 1..16u128 {
+        for k in 1..51u128 {
             let _ = batcher.push(CompletedThumbEvent {
                 gen_id: 7,
                 key: k,
@@ -3195,39 +3826,222 @@ mod tests {
         }
 
         let classify = |k: u128| {
-            if (1..16).contains(&k) {
+            if (1..51).contains(&k) {
                 UiThumbBucket::Visible
-            } else if (100..115).contains(&k) {
+            } else if (100..112).contains(&k) {
                 UiThumbBucket::Overscan
             } else {
                 UiThumbBucket::Discard
             }
         };
 
-        // Tick 1: drenar y aplicar tope de 24 miniaturas por frame
+        // Tick 1: drenar y aplicar tope de 40 visibles por frame; overscan puro no roba presupuesto
         let raw1 = batcher.drain();
         let coalesced1 = coalesce_completed_events(raw1, 7);
         let tick1 = prioritize_and_cap_ui_batch(coalesced1, 7, MAX_UI_THUMBS_PER_FRAME, classify);
 
-        assert_eq!(tick1.discarded_keys.len(), 5, "los 5 ítems fuera de ventana deben descartarse sin gastar presupuesto");
-        assert_eq!(tick1.ready_ok.len(), MAX_UI_THUMBS_PER_FRAME);
-        // Los 15 visibles deben salir TODOS primero, seguidos de 9 overscan
-        assert!(tick1.ready_ok[..15].iter().all(|(k, _)| (1..16).contains(k)));
-        assert!(tick1.ready_ok[15..].iter().all(|(k, _)| (100..115).contains(k)));
-        assert_eq!(tick1.deferred.len(), 6, "el excedente de 6 ítems de overscan debe diferirse al siguiente tick");
+        assert_eq!(
+            tick1.ready_outside_cache.len(),
+            5,
+            "los 5 ítems fuera de ventana deben conservarse en caché sin gastar presupuesto"
+        );
+        assert!(
+            tick1
+                .ready_outside_cache
+                .iter()
+                .all(|(k, _)| (900..905).contains(k))
+        );
+        assert_eq!(tick1.ready_visible.len(), MAX_UI_THUMBS_PER_FRAME);
+        assert!(tick1.ready_visible.iter().all(|(k, _)| (1..51).contains(k)));
+        assert_eq!(
+            tick1.ready_overscan_cache.len(),
+            12,
+            "overscan puro debe ir directo a UiThumbLru sin consumir el cupo de render visible"
+        );
+        assert_eq!(
+            tick1.deferred.len(),
+            10,
+            "el excedente de 10 ítems visibles debe diferirse al siguiente tick"
+        );
 
-        // Reencolar remanente al frente y verificar programación del próximo tick (<= 10 ms)
+        // Reencolar remanente al frente y verificar programación del próximo tick (<= 8 ms)
         let next_delay = batcher
             .requeue_front(tick1.deferred)
-            .expect("debe agendar el siguiente tick de 10 ms para el remanente");
+            .expect("debe agendar el siguiente tick de UI para el remanente");
         assert!(next_delay <= Duration::from_millis(UI_THUMB_BATCH_WINDOW_MS));
 
-        // Tick 2: drenar los 6 ítems restantes sin pérdidas
+        // Tick 2: drenar los 10 ítems visibles restantes sin pérdidas
         let raw2 = batcher.drain();
         let coalesced2 = coalesce_completed_events(raw2, 7);
         let tick2 = prioritize_and_cap_ui_batch(coalesced2, 7, MAX_UI_THUMBS_PER_FRAME, classify);
-        assert_eq!(tick2.ready_ok.len(), 6);
-        assert!(tick2.ready_ok.iter().all(|(k, _)| (100..115).contains(k)));
+        assert_eq!(tick2.ready_visible.len(), 10);
+        assert!(tick2.ready_visible.iter().all(|(k, _)| (1..51).contains(k)));
+        assert!(tick2.ready_overscan_cache.is_empty());
+        assert!(tick2.ready_outside_cache.is_empty());
         assert!(tick2.deferred.is_empty());
+    }
+
+    #[test]
+    fn visible_cache_only_promotes_immediately_to_cold_without_duplicate_claims() {
+        let mut requested: HashMap<u128, ThumbRequestState> = HashMap::new();
+
+        // Overscan -> VisibleCacheOnly -> VisibleCold (promoción estrictamente creciente)
+        assert!(GridState::claim_overscan_key(&mut requested, 42));
+        assert!(!GridState::claim_overscan_key(&mut requested, 42));
+        assert!(GridState::claim_visible_key(&mut requested, 42, false));
+        assert!(!GridState::claim_visible_key(&mut requested, 42, false));
+        assert_eq!(
+            requested.get(&42),
+            Some(&ThumbRequestState::VisibleCacheOnly)
+        );
+
+        // Al frenar el scroll (`allow_cold = true`), debe promover al instante sin esperar `cache_miss`
+        assert!(GridState::claim_visible_key(&mut requested, 42, true));
+        assert_eq!(requested.get(&42), Some(&ThumbRequestState::VisibleCold));
+
+        // Ya en `VisibleCold`, ninguna solicitud de menor o igual nivel debe duplicar el envío
+        assert!(!GridState::claim_visible_key(&mut requested, 42, true));
+        assert!(!GridState::claim_visible_key(&mut requested, 42, false));
+        assert!(!GridState::claim_overscan_key(&mut requested, 42));
+    }
+
+    #[test]
+    fn rebuilding_row_plan_releases_thumbnail_claims_for_new_rows() {
+        let mut st = GridState::new(
+            ViewQuery {
+                view_mode: ViewMode::Folders,
+                current_path: "lib:1".into(),
+                search_query: String::new(),
+                sort_criteria: crate::db::SortCriteria::Date,
+                sort_order: crate::db::SortOrder::Desc,
+            },
+            400,
+            false,
+            196.0,
+            Rc::new(RefCell::new(HashSet::new())),
+        );
+        st.requested_thumbs
+            .insert(42, ThumbRequestState::VisibleCold);
+        st.thumb_waiters.insert(42, vec![(3, 0)]);
+
+        st.rebuild_row_plan();
+
+        assert!(st.thumb_waiters.is_empty());
+        assert!(
+            GridState::claim_visible_key(&mut st.requested_thumbs, 42, true),
+            "las filas reconstruidas deben poder volver a solicitar una miniatura en vuelo"
+        );
+    }
+
+    #[test]
+    fn pending_row_dispatch_coalesces_dedups_drops_cancelled_and_upgrades_on_settle() {
+        let mut st = GridState::new(
+            ViewQuery {
+                view_mode: ViewMode::Folders,
+                current_path: "lib:1".into(),
+                search_query: String::new(),
+                sort_criteria: crate::db::SortCriteria::Date,
+                sort_order: crate::db::SortOrder::Desc,
+            },
+            400,
+            false,
+            196.0,
+            Rc::new(RefCell::new(HashSet::new())),
+        );
+        let gen_counter = Arc::new(AtomicU64::new(0));
+        let vp = Arc::new(ViewportWindow::new_unbounded());
+        vp.update(10, 20, 15);
+
+        let alive_tok = ThumbCancelToken::for_viewport_row(gen_counter.clone(), 0, vp.clone(), 12);
+        let dead_tok = ThumbCancelToken::for_viewport_row(gen_counter, 0, vp, 90);
+
+        // Simular acumulación durante scroll rápido (`VisibleCacheOnly`) de dos filas + 1 cancelada + 1 duplicada
+        st.fast_scrolling = true;
+        assert!(GridState::claim_visible_key(
+            &mut st.requested_thumbs,
+            1,
+            false
+        ));
+        assert!(GridState::claim_visible_key(
+            &mut st.requested_thumbs,
+            2,
+            false
+        ));
+        st.pending_row_thumbs.push(ThumbBatchItem {
+            path: "a.jpg".into(),
+            media_type: "image".into(),
+            max_size: 400,
+            key: 1,
+            priority: ThumbPriority::Visible,
+            cancel: Some(alive_tok.clone()),
+        });
+        st.pending_row_thumbs.push(ThumbBatchItem {
+            path: "a_dup.jpg".into(),
+            media_type: "image".into(),
+            max_size: 400,
+            key: 1,
+            priority: ThumbPriority::Visible,
+            cancel: Some(alive_tok),
+        });
+        st.pending_row_thumbs.push(ThumbBatchItem {
+            path: "offscreen.jpg".into(),
+            media_type: "image".into(),
+            max_size: 400,
+            key: 2,
+            priority: ThumbPriority::Visible,
+            cancel: Some(dead_tok),
+        });
+        st.row_dispatch_scheduled = true;
+
+        // El scroll se asienta antes del flush -> debe drenar en 1 lote deduplicado, descartar la 2 y promover la 1 a VisibleCold
+        st.fast_scrolling = false;
+        let (gen_id, allow_cold, batch) = st.drain_pending_row_thumbs();
+        assert_eq!(gen_id, 0);
+        assert!(allow_cold);
+        assert!(!st.row_dispatch_scheduled);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].key, 1);
+        assert_eq!(
+            st.requested_thumbs.get(&1),
+            Some(&ThumbRequestState::VisibleCold)
+        );
+        assert!(
+            !st.requested_thumbs.contains_key(&2),
+            "ítem cancelado antes de enviarse debe limpiar `requested_thumbs` para permitir reintento futuro"
+        );
+    }
+
+    #[test]
+    fn observed_visible_range_tracks_materialized_rows_despite_scroll_y_drift() {
+        let mut st = GridState::new(
+            ViewQuery {
+                view_mode: ViewMode::All,
+                current_path: String::new(),
+                search_query: String::new(),
+                sort_criteria: crate::db::SortCriteria::Date,
+                sort_order: crate::db::SortOrder::Desc,
+            },
+            400,
+            false,
+            196.0,
+            Rc::new(RefCell::new(HashSet::new())),
+        );
+        st.layout.cols = 4;
+        st.layout.card_h = 150.0;
+        st.viewport_h = 650.0;
+        st.total_files = 4000; // 1000 filas de 162 px
+        st.rebuild_row_plan();
+
+        // Simular que `scroll_y` apunta a ~fila 200 por desfase del estimado de ListView,
+        // pero Slint materializa realmente las filas 500..504 tras arrastrar la barra.
+        st.scroll_y = -(162.0 * 200.0);
+        assert!(st.note_materialized_row(500));
+        assert!(!st.note_materialized_row(502));
+
+        let (first, last) = st.current_visible_row_range();
+        assert!(
+            first <= 500 && last >= 503,
+            "el rango visible debe anclarse a las filas reales 500..504, obtenido {first}..={last}"
+        );
     }
 }

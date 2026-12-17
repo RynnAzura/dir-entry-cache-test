@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::{lower_current_thread_priority, unix_now_secs};
 
+const SCHEMA_VERSION: i32 = 2;
 const TOUCH_COOLDOWN_SECS: i64 = 3600;
 const MAX_RECENT_TOUCH_CACHE: usize = 16_384;
 
@@ -24,20 +25,53 @@ const PURGE_YIELD_MS: u64 = 25;
 const PURGE_VACUUM_PAGES: u32 = 32;
 
 // ---------------------------------------------------------------------------
-// Caché de disco embebida en SQLite WAL (1 archivo, 4 lectores mmap + escritor por lotes)
+// Mapeo biyectivo `u128 <-> (slot: i64, key_tag: i64)` para `INTEGER PRIMARY KEY`
+// sin índice auxiliar `sqlite_autoindex` ni asignaciones en heap en `rarray`.
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn encode_key(key: u128) -> (i64, i64) {
+    let lo = key as u64;
+    let hi = (key >> 64) as u64;
+    let slot = (lo ^ splitmix64(hi)) as i64;
+    let tag = hi as i64;
+    (slot, tag)
+}
+
+#[inline]
+fn decode_key(slot: i64, tag: i64) -> u128 {
+    let hi = tag as u64;
+    let lo = (slot as u64) ^ splitmix64(hi);
+    (lo as u128) | ((hi as u128) << 64)
+}
+
+// ---------------------------------------------------------------------------
+// Caché de disco embebida en SQLite WAL (esquema v2 dividido: `thumbs_meta` + `thumbs_data`)
 // ---------------------------------------------------------------------------
 
 enum DiskWriteCmd {
     Put {
-        key: [u8; 16],
-        data: Arc<[u8]>,
+        slot: i64,
+        tag: i64,
+        data: Arc<Vec<u8>>,
         now: i64,
     },
     Touch {
-        key: [u8; 16],
+        slot: i64,
+        tag: i64,
         now: i64,
     },
-    Delete([u8; 16]),
+    Delete {
+        slot: i64,
+        tag: i64,
+    },
     Clear(mpsc::SyncSender<()>),
     Shutdown,
 }
@@ -95,28 +129,65 @@ impl DiskThumbCache {
         )
         .map_err(|e| format!("Error abriendo thumbs_cache.db: {e}"))?;
 
+        let current_ver: i32 = writer
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        if current_ver < SCHEMA_VERSION {
+            let has_legacy_table: bool = writer
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thumbs')",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                != 0;
+            if has_legacy_table {
+                writer
+                    .execute_batch(
+                        "DROP TABLE IF EXISTS thumbs;
+                         DROP INDEX IF EXISTS idx_thumbs_lru;
+                         DROP INDEX IF EXISTS idx_thumbs_lru_v2;
+                         PRAGMA journal_mode = DELETE;
+                         PRAGMA page_size = 16384;
+                         PRAGMA auto_vacuum = INCREMENTAL;
+                         VACUUM;",
+                    )
+                    .map_err(|e| format!("Error migrando thumbs_cache.db a v2: {e}"))?;
+            } else {
+                writer
+                    .execute_batch(
+                        "PRAGMA page_size = 16384;
+                         PRAGMA auto_vacuum = INCREMENTAL;",
+                    )
+                    .map_err(|e| format!("Error configurando thumbs_cache.db: {e}"))?;
+            }
+        }
+
         writer
-            .execute_batch(
-                "PRAGMA page_size = 16384;
-                 PRAGMA auto_vacuum = INCREMENTAL;
-                 PRAGMA journal_mode = WAL;
+            .execute_batch(&format!(
+                "PRAGMA journal_mode = WAL;
                  PRAGMA synchronous = NORMAL;
                  PRAGMA temp_store = MEMORY;
                  PRAGMA cache_size = -8000;
                  PRAGMA busy_timeout = 5000;
-                 CREATE TABLE IF NOT EXISTS thumbs (
-                     key BLOB PRIMARY KEY NOT NULL,
-                     data BLOB NOT NULL,
+                 CREATE TABLE IF NOT EXISTS thumbs_meta (
+                     slot INTEGER PRIMARY KEY,
+                     key_tag INTEGER NOT NULL,
                      size INTEGER NOT NULL,
                      last_access INTEGER NOT NULL
                  );
-                 DROP INDEX IF EXISTS idx_thumbs_lru;
-                 CREATE INDEX IF NOT EXISTS idx_thumbs_lru_v2 ON thumbs (last_access, size);",
-            )
+                 CREATE TABLE IF NOT EXISTS thumbs_data (
+                     slot INTEGER PRIMARY KEY,
+                     data BLOB NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_thumbs_meta_lru ON thumbs_meta (last_access, size);
+                 PRAGMA user_version = {SCHEMA_VERSION};"
+            ))
             .map_err(|e| format!("Error inicializando thumbs_cache.db: {e}"))?;
 
         let initial_bytes: u64 = writer
-            .query_row("SELECT COALESCE(SUM(size), 0) FROM thumbs", [], |r| {
+            .query_row("SELECT COALESCE(SUM(size), 0) FROM thumbs_meta", [], |r| {
                 r.get::<_, i64>(0)
             })
             .unwrap_or(0)
@@ -177,41 +248,49 @@ impl DiskThumbCache {
 
     fn apply_put_batch(
         tx: &rusqlite::Transaction<'_>,
-        puts: &mut Vec<([u8; 16], Arc<[u8]>, i64)>,
+        puts: &mut Vec<(i64, i64, Arc<Vec<u8>>, i64)>,
         initial_approx: u64,
-        touched_in_puts: &mut Vec<([u8; 16], i64)>,
+        touched_in_puts: &mut Vec<(i64, i64)>,
         #[cfg(test)] overwrite_selects: &AtomicUsize,
     ) -> u64 {
         let mut next_approx = initial_approx;
-        let Ok(mut ins_stmt) = tx.prepare_cached(
-            "INSERT OR IGNORE INTO thumbs (key, data, size, last_access) VALUES (?1, ?2, ?3, ?4)",
+        let Ok(mut ins_meta) = tx.prepare_cached(
+            "INSERT OR IGNORE INTO thumbs_meta (slot, key_tag, size, last_access) VALUES (?1, ?2, ?3, ?4)",
+        ) else {
+            puts.clear();
+            return next_approx;
+        };
+        let Ok(mut put_data) = tx.prepare_cached(
+            "INSERT OR REPLACE INTO thumbs_data (slot, data) VALUES (?1, ?2)",
         ) else {
             puts.clear();
             return next_approx;
         };
 
         let mut old_stmt: Option<rusqlite::CachedStatement<'_>> = None;
-        let mut upd_stmt: Option<rusqlite::CachedStatement<'_>> = None;
+        let mut upd_meta: Option<rusqlite::CachedStatement<'_>> = None;
 
-        for (key, data, now) in puts.drain(..) {
+        for (slot, tag, data, now) in puts.drain(..) {
             let sz = data.len() as i64;
-            match ins_stmt.execute(params![key.as_slice(), data.as_ref(), sz, now]) {
+            match ins_meta.execute(params![slot, tag, sz, now]) {
                 Ok(1) => {
-                    // Caso común (clave nueva): suma directa sin SELECT previo.
-                    next_approx = next_approx.saturating_add(sz as u64);
-                    touched_in_puts.push((key, now));
+                    // Caso común (clave nueva): 0 SELECTs previos.
+                    if put_data.execute(params![slot, data.as_slice()]).is_ok() {
+                        next_approx = next_approx.saturating_add(sz as u64);
+                        touched_in_puts.push((slot, now));
+                    }
                 }
                 Ok(_) => {
                     // Caso poco frecuente (sobrescritura): consultar tamaño previo y actualizar en sitio.
                     if old_stmt.is_none() {
                         old_stmt = tx
-                            .prepare_cached("SELECT size FROM thumbs WHERE key = ?1")
+                            .prepare_cached("SELECT size FROM thumbs_meta WHERE slot = ?1")
                             .ok();
                     }
-                    if upd_stmt.is_none() {
-                        upd_stmt = tx
+                    if upd_meta.is_none() {
+                        upd_meta = tx
                             .prepare_cached(
-                                "UPDATE thumbs SET data = ?2, size = ?3, last_access = ?4 WHERE key = ?1",
+                                "UPDATE thumbs_meta SET key_tag = ?2, size = ?3, last_access = ?4 WHERE slot = ?1",
                             )
                             .ok();
                     }
@@ -219,21 +298,17 @@ impl DiskThumbCache {
                     overwrite_selects.fetch_add(1, Ordering::Relaxed);
                     let old_sz = old_stmt
                         .as_mut()
-                        .and_then(|s| {
-                            s.query_row(params![key.as_slice()], |r| r.get::<_, i64>(0))
-                                .ok()
-                        })
+                        .and_then(|s| s.query_row(params![slot], |r| r.get::<_, i64>(0)).ok())
                         .unwrap_or(0)
                         .max(0) as u64;
-                    if let Some(upd) = upd_stmt.as_mut()
-                        && upd
-                            .execute(params![key.as_slice(), data.as_ref(), sz, now])
-                            .is_ok()
+                    if let Some(upd) = upd_meta.as_mut()
+                        && upd.execute(params![slot, tag, sz, now]).is_ok()
+                        && put_data.execute(params![slot, data.as_slice()]).is_ok()
                     {
                         next_approx = next_approx
                             .saturating_sub(old_sz)
                             .saturating_add(sz as u64);
-                        touched_in_puts.push((key, now));
+                        touched_in_puts.push((slot, now));
                     }
                 }
                 Err(_) => {}
@@ -243,8 +318,8 @@ impl DiskThumbCache {
     }
 
     /// Ejecuta una única tanda acotada de purga LRU (`<= max_rows` filas y `<= max_bytes` bytes)
-    /// usando el índice cubriente `idx_thumbs_lru_v2 (last_access, size)` + `incremental_vacuum` suave
-    /// y checkpoint WAL pasivo para no bloquear lectores concurrentes.
+    /// leyendo solo el índice cubriente `idx_thumbs_meta_lru (last_access, size)` sin tocar BLOBs
+    /// hasta el `DELETE` final, seguido de `incremental_vacuum` suave y checkpoint WAL pasivo.
     fn purge_one_chunk(
         conn: &mut Connection,
         approx_bytes: u64,
@@ -262,13 +337,13 @@ impl DiskThumbCache {
         let mut freed_bytes = 0u64;
 
         if let Ok(mut stmt) = conn
-            .prepare_cached("SELECT rowid, size FROM thumbs ORDER BY last_access ASC LIMIT ?1")
+            .prepare_cached("SELECT slot, size FROM thumbs_meta ORDER BY last_access ASC LIMIT ?1")
             && let Ok(mut rows) = stmt.query(params![row_limit])
         {
             while let Ok(Some(row)) = rows.next() {
-                let rowid: i64 = row.get(0).unwrap_or(0);
+                let slot: i64 = row.get(0).unwrap_or(0);
                 let sz = row.get::<_, i64>(1).unwrap_or(0).max(0) as u64;
-                victims.push(rowid);
+                victims.push(slot);
                 freed_bytes = freed_bytes.saturating_add(sz);
                 if approx_bytes.saturating_sub(freed_bytes) <= target_bytes
                     || freed_bytes >= byte_budget
@@ -280,7 +355,7 @@ impl DiskThumbCache {
 
         if victims.is_empty() {
             let exact: u64 = conn
-                .query_row("SELECT COALESCE(SUM(size), 0) FROM thumbs", [], |r| {
+                .query_row("SELECT COALESCE(SUM(size), 0) FROM thumbs_meta", [], |r| {
                     r.get::<_, i64>(0)
                 })
                 .unwrap_or(0)
@@ -291,9 +366,13 @@ impl DiskThumbCache {
         let deleted = victims.len();
         let mut committed = false;
         if let Ok(tx) = conn.transaction() {
-            if let Ok(mut del) = tx.prepare_cached("DELETE FROM thumbs WHERE rowid = ?1") {
-                for rowid in victims {
-                    let _ = del.execute(params![rowid]);
+            if let (Ok(mut del_meta), Ok(mut del_data)) = (
+                tx.prepare_cached("DELETE FROM thumbs_meta WHERE slot = ?1"),
+                tx.prepare_cached("DELETE FROM thumbs_data WHERE slot = ?1"),
+            ) {
+                for slot in victims {
+                    let _ = del_meta.execute(params![slot]);
+                    let _ = del_data.execute(params![slot]);
                 }
             }
             committed = tx.commit().is_ok();
@@ -321,19 +400,20 @@ impl DiskThumbCache {
         purge_limits: PurgeLimits,
         #[cfg(test)] metrics: Arc<DiskMetrics>,
     ) {
-        let mut puts: Vec<([u8; 16], Arc<[u8]>, i64)> = Vec::with_capacity(64);
-        let mut touches: HashMap<[u8; 16], i64> = HashMap::with_capacity(128);
-        let mut deletes: Vec<[u8; 16]> = Vec::new();
-        let mut recent_touches: HashMap<[u8; 16], i64> = HashMap::with_capacity(1024);
+        let mut puts: Vec<(i64, i64, Arc<Vec<u8>>, i64)> = Vec::with_capacity(128);
+        let mut touches: HashMap<i64, (i64, i64)> = HashMap::with_capacity(128);
+        let mut deletes: Vec<(i64, i64)> = Vec::new();
+        let mut recent_touches: HashMap<i64, i64> = HashMap::with_capacity(1024);
         let mut purge_target: Option<u64> = (approx_bytes > max_bytes)
             .then(|| ((max_bytes as f64) * PURGE_TARGET_RATIO) as u64);
 
-        let record_touch = |key: [u8; 16],
+        let record_touch = |slot: i64,
+                            tag: i64,
                             now: i64,
-                            batch: &mut HashMap<[u8; 16], i64>,
-                            recent: &mut HashMap<[u8; 16], i64>| {
+                            batch: &mut HashMap<i64, (i64, i64)>,
+                            recent: &mut HashMap<i64, i64>| {
             if recent
-                .get(&key)
+                .get(&slot)
                 .is_some_and(|&prev| now.saturating_sub(prev) < TOUCH_COOLDOWN_SECS)
             {
                 return;
@@ -341,8 +421,8 @@ impl DiskThumbCache {
             if recent.len() >= MAX_RECENT_TOUCH_CACHE {
                 recent.clear();
             }
-            recent.insert(key, now);
-            batch.insert(key, now);
+            recent.insert(slot, now);
+            batch.insert(slot, (tag, now));
         };
 
         loop {
@@ -379,27 +459,37 @@ impl DiskThumbCache {
             let mut pending_clear: Option<mpsc::SyncSender<()>> = None;
             let mut shutdown_requested = false;
             match first {
-                DiskWriteCmd::Put { key, data, now } => puts.push((key, data, now)),
-                DiskWriteCmd::Touch { key, now } => {
-                    record_touch(key, now, &mut touches, &mut recent_touches);
+                DiskWriteCmd::Put {
+                    slot,
+                    tag,
+                    data,
+                    now,
+                } => puts.push((slot, tag, data, now)),
+                DiskWriteCmd::Touch { slot, tag, now } => {
+                    record_touch(slot, tag, now, &mut touches, &mut recent_touches);
                 }
-                DiskWriteCmd::Delete(key) => deletes.push(key),
+                DiskWriteCmd::Delete { slot, tag } => deletes.push((slot, tag)),
                 DiskWriteCmd::Clear(reply) => pending_clear = Some(reply),
                 DiskWriteCmd::Shutdown => break,
             }
 
             if pending_clear.is_none() {
                 let deadline = Instant::now() + Duration::from_millis(120);
-                while puts.len() < 64 && touches.len() < 128 && deletes.len() < 64 {
+                while puts.len() < 128 && touches.len() < 256 && deletes.len() < 64 {
                     let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                         break;
                     };
                     match rx.recv_timeout(rem) {
-                        Ok(DiskWriteCmd::Put { key, data, now }) => puts.push((key, data, now)),
-                        Ok(DiskWriteCmd::Touch { key, now }) => {
-                            record_touch(key, now, &mut touches, &mut recent_touches);
+                        Ok(DiskWriteCmd::Put {
+                            slot,
+                            tag,
+                            data,
+                            now,
+                        }) => puts.push((slot, tag, data, now)),
+                        Ok(DiskWriteCmd::Touch { slot, tag, now }) => {
+                            record_touch(slot, tag, now, &mut touches, &mut recent_touches);
                         }
-                        Ok(DiskWriteCmd::Delete(key)) => deletes.push(key),
+                        Ok(DiskWriteCmd::Delete { slot, tag }) => deletes.push((slot, tag)),
                         Ok(DiskWriteCmd::Clear(reply)) => {
                             pending_clear = Some(reply);
                             break;
@@ -425,7 +515,8 @@ impl DiskThumbCache {
                 purge_target = None;
                 if conn
                     .execute_batch(
-                        "DELETE FROM thumbs;
+                        "DELETE FROM thumbs_data;
+                         DELETE FROM thumbs_meta;
                          PRAGMA incremental_vacuum;
                          PRAGMA wal_checkpoint(TRUNCATE);",
                     )
@@ -443,7 +534,7 @@ impl DiskThumbCache {
             if !puts.is_empty() || !touches.is_empty() || !deletes.is_empty() {
                 if let Ok(tx) = conn.transaction() {
                     let mut next_approx = approx_bytes;
-                    let mut touched_in_puts: Vec<([u8; 16], i64)> = Vec::new();
+                    let mut touched_in_puts: Vec<(i64, i64)> = Vec::new();
                     if !puts.is_empty() {
                         next_approx = Self::apply_put_batch(
                             &tx,
@@ -456,17 +547,21 @@ impl DiskThumbCache {
                     }
 
                     if !deletes.is_empty() {
-                        if let Ok(mut del) = tx
-                            .prepare_cached("DELETE FROM thumbs WHERE key = ?1 RETURNING size")
-                        {
-                            for key in deletes.drain(..) {
+                        if let (Ok(mut del_meta), Ok(mut del_data)) = (
+                            tx.prepare_cached(
+                                "DELETE FROM thumbs_meta WHERE slot = ?1 AND key_tag = ?2 RETURNING size",
+                            ),
+                            tx.prepare_cached("DELETE FROM thumbs_data WHERE slot = ?1"),
+                        ) {
+                            for (slot, tag) in deletes.drain(..) {
                                 if let Ok(old_sz) =
-                                    del.query_row(params![key.as_slice()], |r| r.get::<_, i64>(0))
+                                    del_meta.query_row(params![slot, tag], |r| r.get::<_, i64>(0))
                                 {
+                                    let _ = del_data.execute(params![slot]);
                                     next_approx =
                                         next_approx.saturating_sub(old_sz.max(0) as u64);
+                                    recent_touches.remove(&slot);
                                 }
-                                recent_touches.remove(&key);
                             }
                         } else {
                             deletes.clear();
@@ -474,11 +569,11 @@ impl DiskThumbCache {
                     }
 
                     if !touches.is_empty() {
-                        if let Ok(mut stmt) =
-                            tx.prepare_cached("UPDATE thumbs SET last_access = ?1 WHERE key = ?2")
-                        {
-                            for (key, now) in touches.drain() {
-                                let _ = stmt.execute(params![now, key.as_slice()]);
+                        if let Ok(mut stmt) = tx.prepare_cached(
+                            "UPDATE thumbs_meta SET last_access = ?1 WHERE slot = ?2 AND key_tag = ?3",
+                        ) {
+                            for (slot, (tag, now)) in touches.drain() {
+                                let _ = stmt.execute(params![now, slot, tag]);
                             }
                         } else {
                             touches.clear();
@@ -487,11 +582,11 @@ impl DiskThumbCache {
 
                     if tx.commit().is_ok() {
                         approx_bytes = next_approx;
-                        for (key, now) in touched_in_puts {
+                        for (slot, now) in touched_in_puts {
                             if recent_touches.len() >= MAX_RECENT_TOUCH_CACHE {
                                 recent_touches.clear();
                             }
-                            recent_touches.insert(key, now);
+                            recent_touches.insert(slot, now);
                         }
                     }
                 } else {
@@ -550,13 +645,18 @@ impl DiskThumbCache {
     pub(super) fn get_bytes(&self, key: u128) -> Option<(Vec<u8>, bool)> {
         #[cfg(test)]
         self.metrics.read_queries.fetch_add(1, Ordering::Relaxed);
-        let key_bytes = key.to_le_bytes();
+        let (slot, tag) = encode_key(key);
         let now = unix_now_secs();
         self.with_reader(|conn| {
             let mut stmt = conn
-                .prepare_cached("SELECT data, last_access FROM thumbs WHERE key = ?1")
+                .prepare_cached(
+                    "SELECT d.data, m.last_access
+                     FROM thumbs_meta m
+                     JOIN thumbs_data d ON d.slot = m.slot
+                     WHERE m.slot = ?1 AND m.key_tag = ?2",
+                )
                 .ok()?;
-            stmt.query_row(params![key_bytes.as_slice()], |row| {
+            stmt.query_row(params![slot, tag], |row| {
                 let data: Vec<u8> = row.get(0)?;
                 let last_access: i64 = row.get(1)?;
                 Ok((data, now.saturating_sub(last_access) >= TOUCH_COOLDOWN_SECS))
@@ -565,7 +665,8 @@ impl DiskThumbCache {
         })?
     }
 
-    /// Consulta en bloque hasta cientos de miniaturas en una sola lectura SQLite usando `rarray`.
+    /// Consulta en bloque hasta cientos de miniaturas en una sola lectura SQLite usando `rarray`
+    /// con enteros `i64` (cero asignaciones en heap por clave y búsqueda directa por `INTEGER PRIMARY KEY`).
     pub(super) fn get_bytes_batch(&self, keys: &[u128]) -> HashMap<u128, (Vec<u8>, bool)> {
         let mut out = HashMap::new();
         if keys.is_empty() {
@@ -584,63 +685,70 @@ impl DiskThumbCache {
         for chunk in keys.chunks(256) {
             #[cfg(test)]
             self.metrics.read_queries.fetch_add(1, Ordering::Relaxed);
-            let key_vals = Rc::new(
+            let slot_vals = Rc::new(
                 chunk
                     .iter()
-                    .map(|k| Value::Blob(k.to_le_bytes().to_vec()))
+                    .map(|&k| Value::Integer(encode_key(k).0))
                     .collect::<Vec<Value>>(),
             );
             let _ = self.with_reader(|conn| {
                 let Ok(mut stmt) = conn.prepare_cached(
-                    "SELECT key, data, last_access FROM thumbs WHERE key IN rarray(?1)",
+                    "SELECT m.slot, m.key_tag, d.data, m.last_access
+                     FROM thumbs_meta m
+                     JOIN thumbs_data d ON d.slot = m.slot
+                     WHERE m.slot IN rarray(?1)",
                 ) else {
                     return;
                 };
-                let Ok(rows) = stmt.query_map(params![key_vals], |row| {
-                    let key_blob: Vec<u8> = row.get(0)?;
-                    let data: Vec<u8> = row.get(1)?;
-                    let last_access: i64 = row.get(2)?;
-                    Ok((key_blob, data, last_access))
+                let Ok(rows) = stmt.query_map(params![slot_vals], |row| {
+                    let slot: i64 = row.get(0)?;
+                    let tag: i64 = row.get(1)?;
+                    let data: Vec<u8> = row.get(2)?;
+                    let last_access: i64 = row.get(3)?;
+                    Ok((slot, tag, data, last_access))
                 }) else {
                     return;
                 };
-                for row in rows.flatten() {
-                    if let Ok(arr) = <[u8; 16]>::try_from(row.0.as_slice()) {
-                        let k = u128::from_le_bytes(arr);
-                        let needs_touch = now.saturating_sub(row.2) >= TOUCH_COOLDOWN_SECS;
-                        out.insert(k, (row.1, needs_touch));
-                    }
+                for (slot, tag, data, last_access) in rows.flatten() {
+                    let k = decode_key(slot, tag);
+                    let needs_touch = now.saturating_sub(last_access) >= TOUCH_COOLDOWN_SECS;
+                    out.insert(k, (data, needs_touch));
                 }
             });
         }
         out
     }
 
-    /// Envía la miniatura codificada (`Arc<[u8]>`, sin copia extra respecto a L1.5) al escritor SQLite
+    /// Envía la miniatura codificada (`Arc<Vec<u8>>`, sin copia extra respecto a L1.5) al escritor SQLite
     /// aplicando backpressure limpio desde los hilos dedicados de baja prioridad del encoder JPEG.
-    pub(super) fn put_blocking(&self, key: u128, data: Arc<[u8]>) {
+    pub(super) fn put_blocking(&self, key: u128, data: Arc<Vec<u8>>) {
+        let (slot, tag) = encode_key(key);
         let _ = self.writer_tx.send(DiskWriteCmd::Put {
-            key: key.to_le_bytes(),
+            slot,
+            tag,
             data,
             now: unix_now_secs(),
         });
     }
 
     pub(super) fn touch_async(&self, key: u128) {
+        let (slot, tag) = encode_key(key);
         let _ = self.writer_tx.try_send(DiskWriteCmd::Touch {
-            key: key.to_le_bytes(),
+            slot,
+            tag,
             now: unix_now_secs(),
         });
     }
 
     pub(super) fn delete_async(&self, key: u128) {
-        let _ = self.writer_tx.try_send(DiskWriteCmd::Delete(key.to_le_bytes()));
+        let (slot, tag) = encode_key(key);
+        let _ = self.writer_tx.try_send(DiskWriteCmd::Delete { slot, tag });
     }
 
     pub(super) fn stats(&self) -> (u64, u64) {
         self.with_reader(|conn| {
             let mut stmt = conn
-                .prepare_cached("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM thumbs")
+                .prepare_cached("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM thumbs_meta")
                 .ok()?;
             stmt.query_row([], |row| {
                 let c: i64 = row.get(0)?;
@@ -739,12 +847,29 @@ mod tests {
     }
 
     #[test]
+    fn key_encoding_is_bijective_for_full_u128_range() {
+        let samples = [
+            0u128,
+            1,
+            u64::MAX as u128,
+            (u64::MAX as u128) + 1,
+            u128::MAX,
+            0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128,
+            0xdead_beef_cafe_babe_1234_5678_9abc_def0u128,
+        ];
+        for &k in &samples {
+            let (slot, tag) = encode_key(k);
+            assert_eq!(decode_key(slot, tag), k);
+        }
+    }
+
+    #[test]
     fn disk_thumb_cache_put_get_purge_and_clear() {
         let dir = TempDir::new("basic");
         let cache = DiskThumbCache::open(&dir.0, 2048).unwrap();
 
-        cache.put_blocking(10, Arc::from(vec![1u8; 800]));
-        cache.put_blocking(20, Arc::from(vec![2u8; 800]));
+        cache.put_blocking(10, Arc::new(vec![1u8; 800]));
+        cache.put_blocking(20, Arc::new(vec![2u8; 800]));
 
         // Esperar a la ventana de escritura por lotes (120 ms)
         std::thread::sleep(Duration::from_millis(220));
@@ -762,7 +887,7 @@ mod tests {
         assert!(!batch.contains_key(&999));
 
         // Superar 2048 bytes -> la purga incremental debe desalojar la entrada más vieja
-        cache.put_blocking(30, Arc::from(vec![3u8; 900]));
+        cache.put_blocking(30, Arc::new(vec![3u8; 900]));
         std::thread::sleep(Duration::from_millis(240));
         let (cnt, total_b) = cache.stats();
         assert!(total_b <= 2048, "total bytes {total_b} should be <= 2048");
@@ -780,7 +905,7 @@ mod tests {
 
         // 10 claves nuevas -> 0 SELECTs previos
         for k in 1..=10u128 {
-            cache.put_blocking(k, Arc::from(vec![k as u8; 500]));
+            cache.put_blocking(k, Arc::new(vec![k as u8; 500]));
         }
         std::thread::sleep(Duration::from_millis(240));
         assert_eq!(cache.stats(), (10, 5000));
@@ -791,8 +916,8 @@ mod tests {
         );
 
         // Sobrescribir clave 3 (crece 500 -> 1200) y clave 4 (encoge 500 -> 200)
-        cache.put_blocking(3, Arc::from(vec![0xAA; 1200]));
-        cache.put_blocking(4, Arc::from(vec![0xBB; 200]));
+        cache.put_blocking(3, Arc::new(vec![0xAA; 1200]));
+        cache.put_blocking(4, Arc::new(vec![0xBB; 200]));
         std::thread::sleep(Duration::from_millis(240));
 
         assert_eq!(cache.overwrite_select_count(), 2);
@@ -820,7 +945,7 @@ mod tests {
 
         // Insertar 24 claves × 500 B = 12,000 B (necesita eliminar ~17 filas -> al menos 4–5 tandas acotadas)
         for k in 1..=24u128 {
-            cache.put_blocking(k, Arc::from(vec![k as u8; 500]));
+            cache.put_blocking(k, Arc::new(vec![k as u8; 500]));
         }
 
         // Esperar a que las tandas incrementales completen suavemente
@@ -837,8 +962,14 @@ mod tests {
         }
 
         let (cnt, total_b) = cache.stats();
-        assert!(total_b <= 3600, "total_b={total_b} debe quedar <= target 3600");
-        assert!(cnt >= 6 && cnt <= 8, "esperado 6..=8 filas restantes, actual {cnt}");
+        assert!(
+            total_b <= 3600,
+            "total_b={total_b} debe quedar <= target 3600"
+        );
+        assert!(
+            (6..=8).contains(&cnt),
+            "esperado 6..=8 filas restantes, actual {cnt}"
+        );
         assert!(
             cache.purge_chunk_count() >= 3,
             "la purga debe repartirse en múltiples tandas acotadas (ejecutadas: {})",
@@ -846,5 +977,56 @@ mod tests {
         );
 
         cache.shutdown();
+    }
+
+    #[test]
+    fn migrates_legacy_v1_table_cleanly_to_v2_split_schema() {
+        let dir = TempDir::new("migrate_v1");
+        let db_path = dir.0.join("thumbs_cache.db");
+
+        // Crear una base de datos con el esquema v1 antiguo (`thumbs`)
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE thumbs (
+                     key BLOB PRIMARY KEY NOT NULL,
+                     data BLOB NOT NULL,
+                     size INTEGER NOT NULL,
+                     last_access INTEGER NOT NULL
+                 );
+                 CREATE INDEX idx_thumbs_lru_v2 ON thumbs (last_access, size);
+                 INSERT INTO thumbs (key, data, size, last_access)
+                 VALUES (X'0102030405060708090A0B0C0D0E0F10', X'AABBCC', 3, 1000);",
+            )
+            .unwrap();
+        }
+
+        let cache = DiskThumbCache::open(&dir.0, 64 * 1024).unwrap();
+        assert_eq!(cache.stats(), (0, 0));
+
+        let k = 0x1234_5678_9abc_def0_0fed_cba9_8765_4321u128;
+        cache.put_blocking(k, Arc::new(vec![0x5A; 300]));
+        std::thread::sleep(Duration::from_millis(220));
+
+        assert_eq!(cache.stats(), (1, 300));
+        assert_eq!(cache.get_bytes(k).unwrap().0.len(), 300);
+
+        cache.shutdown();
+
+        // Verificar que la tabla vieja desapareció y `user_version == 2`
+        let conn = Connection::open(&db_path).unwrap();
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        let legacy_exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thumbs')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        assert_eq!(legacy_exists, 0);
     }
 }

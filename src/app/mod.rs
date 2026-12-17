@@ -7,6 +7,7 @@ pub mod helpers;
 mod layout;
 mod lru;
 mod selection;
+mod thumb_cache_loader;
 mod viewer;
 mod viewer_hud;
 mod viewer_video;

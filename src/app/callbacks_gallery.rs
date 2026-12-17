@@ -406,12 +406,20 @@ pub(super) fn register_gallery_callbacks(app: &AppWindow, ctrl: Weak<AppControll
                 if let Some((new_idx, row_idx, needs_scroll)) = ctrl.grid.move_focus(cur, dx, dy) {
                     ui.set_focused_media_index(new_idx as i32);
                     if needs_scroll {
+                        ctrl.grid.begin_programmatic_scroll();
                         ui.invoke_ensure_row_visible(row_idx as i32);
+                        let actual_y = ui.get_list_scroll_y();
+                        let years = ctrl
+                            .grid
+                            .end_programmatic_scroll_at_row(row_idx, actual_y);
+                        ctrl.update_timeline_years_model(years);
+                        ctrl.grid.settle_visible_rows();
                     }
                 }
             }
         });
     }
+
 
     {
         let w = ctrl.clone();
@@ -988,6 +996,8 @@ pub(super) fn register_gallery_callbacks(app: &AppWindow, ctrl: Weak<AppControll
                         ctrl.grid.clear_ui_thumbs();
                         if cur_y < -1.0 {
                             ctrl.apply_restored_scroll(target);
+                        } else {
+                            ctrl.grid.settle_visible_rows();
                         }
                         ctrl.refresh_cache_stats();
                         if let Some(ui) = ctrl.ui.upgrade() {

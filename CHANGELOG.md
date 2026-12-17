@@ -6,12 +6,38 @@ El formato sigue el estándar [Keep a Changelog](https://keepachangelog.com/es-E
 
 * **MAYOR (`1.0.0`):** Cambios grandes o primera versión pública estable.
 * **MENOR (`0.2.0`):** Nuevas funciones compatibles con versiones anteriores.
-* **PARCHE (`0.1.1`):** Corrección de bugs, pulido visual o mejoras internas de rendimiento.
+* **PARCHE (`0.1.2`):** Corrección de bugs, pulido visual o mejoras internas de rendimiento.
 
 ---
 ## [Por lanzar]
 
 ---
+
+## [0.1.2] — 2026-12-16
+
+Mejoras de fiabilidad en la carga de miniaturas para recuperar automáticamente las que podían quedar vacías, además de ajustes de memoria y robustez del procesamiento en segundo plano.
+
+### Añadido
+
+* **Reconciliación automática de miniaturas:** cada 1.2 segundos, mientras la galería está en reposo, revalida las filas visibles y cercanas y vuelve a reclamar solicitudes huérfanas. La carga permanece limitada al viewport y su overscan; no precarga toda la biblioteca.
+
+### Corregido
+
+* **Miniaturas que quedaban sin cargar:** las solicitudes visibles que se pierden o quedan huérfanas se detectan y reintentan sin duplicar operaciones activas ni resultados pendientes.
+* **Resultados fuera del viewport:** los resultados válidos se conservan en caché aunque la fila haya salido de pantalla, para mostrarse al volver a ella.
+* **Robustez de los workers:** se garantiza la finalización de callbacks al descartar trabajos y el pool continúa trabajando tras un pánico aislado.
+
+### Mejorado
+
+* **Aceleración JPEG TurboJPEG en el instalador Windows:** el binario distribuido se compiló con `--features turbojpeg`, habilitando el backend SIMD de `libjpeg-turbo` y su IDCT escalado.
+* **Memoria y caché:** se reduce el uso transitorio de memoria al procesar PNGs en escala de grises y se sincroniza la limpieza de caché con escrituras concurrentes.
+* **Despacho de overscan:** evita perder trabajo de precarga si aparece una solicitud visible durante la planificación, preservando la prioridad de las filas visibles.
+
+### Requisitos de esta versión
+
+* **SO:** Windows 10/11 de 64 bits.
+* **GPU:** Compatible con OpenGL 3.3 Core / OpenGL ES 3.0 (ANGLE).
+* **Opcional:** `ffmpeg` en el `PATH` del sistema para miniaturas de videos que no estén en la caché de Windows.
 
 ## [0.1.1] — 2026-12-14
 

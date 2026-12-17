@@ -153,7 +153,10 @@ impl<T> QueuedJob<T> {
     #[inline]
     fn effective_priority(&self) -> ThumbPriority {
         if self.priority == ThumbPriority::Visible
-            || self.cancel.as_ref().is_some_and(|c| c.is_promoted_to_visible())
+            || self
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.is_promoted_to_visible())
         {
             ThumbPriority::Visible
         } else {
@@ -343,7 +346,7 @@ impl<T: Send + 'static> PriorityWorkerPool<T> {
                         let best_idx = Self::best_job_index(&guard.jobs);
                         let best_prio = guard.jobs[best_idx].effective_priority();
                         // Subordinación estricta: no iniciar trabajos de Overscan (P1) mientras
-                        // exista cualquier miniatura Visible (P0) pendiente en el motor.
+                        // exista cualquier miniatura Visible (P0) pendiente en el carril correspondiente.
                         if best_prio == ThumbPriority::Visible
                             || pending_visible.load(Ordering::Acquire) == 0
                         {
@@ -382,7 +385,11 @@ impl<T: Send + 'static> PriorityWorkerPool<T> {
             if job.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                 on_cancel(job.payload);
             } else {
-                worker_fn(job.payload);
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker_fn(job.payload)))
+                    .is_err()
+                {
+                    eprintln!("thumbnail worker panicked; worker thread will continue");
+                }
             }
         }
     }
@@ -442,6 +449,74 @@ impl<T: Send + 'static> PriorityWorkerPool<T> {
         }
     }
 
+    /// Inserta un lote completo bajo una única adquisición del `Mutex` y recalcula
+    /// `queued_visible` una sola vez, evitando contención `O(N * Q)` en fan-out L2/L3.
+    pub(super) fn submit_batch(&self, items: Vec<(ThumbPriority, Option<ThumbCancelToken>, T)>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut evicted: Vec<T> = Vec::new();
+        let mut alive: Vec<(ThumbPriority, Option<ThumbCancelToken>, T)> =
+            Vec::with_capacity(items.len());
+        for (priority, cancel, payload) in items {
+            if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                evicted.push(payload);
+            } else {
+                alive.push((priority, cancel, payload));
+            }
+        }
+
+        if !alive.is_empty() {
+            let (lock, cv) = &*self.state;
+            if let Ok(mut guard) = lock.lock() {
+                if guard.shutting_down {
+                    for (_, _, payload) in alive {
+                        evicted.push(payload);
+                    }
+                } else {
+                    let pending_vis_zero = self.pending_visible.load(Ordering::Acquire) == 0;
+                    let mut wakeable_count = 0usize;
+                    guard.jobs.reserve(alive.len());
+                    for (priority, cancel, payload) in alive {
+                        let seq = guard.next_seq;
+                        guard.next_seq = guard.next_seq.wrapping_add(1);
+                        let job = QueuedJob {
+                            priority,
+                            seq,
+                            cancel,
+                            payload,
+                        };
+                        if job.effective_priority() == ThumbPriority::Visible || pending_vis_zero {
+                            wakeable_count += 1;
+                        }
+                        guard.jobs.push(job);
+                    }
+                    if guard.jobs.len() > self.max_queue {
+                        Self::sweep_cancelled(&mut guard.jobs, &mut evicted);
+                        while guard.jobs.len() > self.max_queue {
+                            let worst_idx = Self::worst_job_index(&guard.jobs);
+                            evicted.push(guard.jobs.swap_remove(worst_idx).payload);
+                        }
+                    }
+                    Self::recount_queued_visible(&guard.jobs, &self.queued_visible);
+                    if wakeable_count == 1 {
+                        cv.notify_one();
+                    } else if wakeable_count > 1 {
+                        cv.notify_all();
+                    }
+                }
+            } else {
+                for (_, _, payload) in alive {
+                    evicted.push(payload);
+                }
+            }
+        }
+
+        for p in evicted {
+            (self.on_cancel)(p);
+        }
+    }
+
     /// Expulsa de inmediato cualquier trabajo encolado cuya fila ya salió del viewport vivo
     /// o cuyo `overscan_gen` fue invalidado.
     pub(super) fn purge_cancelled(&self) {
@@ -487,11 +562,11 @@ impl<T: Send + 'static> Drop for PriorityWorkerPool<T> {
 }
 
 // ---------------------------------------------------------------------------
-// Caché L1.5 sharded de bytes JPEG comprimidos en RAM (`Arc<[u8]>`, 0 copias)
+// Caché L1.5 sharded de bytes JPEG comprimidos en RAM (`Arc<Vec<u8>>`, 0 copias)
 // ---------------------------------------------------------------------------
 
 pub(super) struct ShardedCompressedCache {
-    shards: Vec<Mutex<LruCache<u128, Arc<[u8]>>>>,
+    shards: Vec<Mutex<LruCache<u128, Arc<Vec<u8>>>>>,
     mask: usize,
 }
 
@@ -522,13 +597,13 @@ impl ShardedCompressedCache {
     }
 
     #[inline]
-    pub(super) fn get(&self, key: u128) -> Option<Arc<[u8]>> {
+    pub(super) fn get(&self, key: u128) -> Option<Arc<Vec<u8>>> {
         let idx = self.shard_idx(key);
         self.shards[idx].lock().ok()?.get_cloned(&key)
     }
 
     #[inline]
-    pub(super) fn insert(&self, key: u128, bytes: Arc<[u8]>) {
+    pub(super) fn insert(&self, key: u128, bytes: Arc<Vec<u8>>) {
         let len = bytes.len();
         if len == 0 {
             return;
@@ -583,14 +658,14 @@ mod tests {
     fn sharded_compressed_cache_respects_budget_lru_invalidation_and_concurrency() {
         // 1 shard determinista para verificar orden LRU exacto, presupuesto y compactación
         let single = ShardedCompressedCache::new(1, 1000, 600);
-        single.insert(1, Arc::from(vec![1u8; 400]));
-        single.insert(2, Arc::from(vec![2u8; 400]));
+        single.insert(1, Arc::new(vec![1u8; 400]));
+        single.insert(2, Arc::new(vec![2u8; 400]));
         assert_eq!(single.total_bytes(), 800);
         assert_eq!(single.len(), 2);
         // Tocar clave 1 para mantenerla MRU
         assert_eq!(single.get(1).unwrap().len(), 400);
         // Insertar clave 3 (400 B) -> debe evictar clave 2 (LRU) manteniendo total <= 1000
-        single.insert(3, Arc::from(vec![3u8; 400]));
+        single.insert(3, Arc::new(vec![3u8; 400]));
         assert!(single.get(1).is_some());
         assert!(single.get(2).is_none());
         assert!(single.get(3).is_some());
@@ -610,7 +685,7 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 for i in 0..200u128 {
                     let k = (t << 32) | i;
-                    c.insert(k, Arc::from(vec![(i & 0xFF) as u8; 256]));
+                    c.insert(k, Arc::new(vec![(i & 0xFF) as u8; 256]));
                     if i % 3 == 0 {
                         let _ = c.get(k);
                     }
@@ -725,7 +800,7 @@ mod tests {
     fn priority_pool_subordinates_overscan_to_visible_and_cancels_p1_on_jump() {
         let gen_counter = Arc::new(AtomicU64::new(1));
         let vp = Arc::new(ViewportWindow::new_unbounded());
-        let pending_vis = Arc::new(AtomicUsize::new(1)); // Simula P0 activo en el motor
+        let pending_vis = Arc::new(AtomicUsize::new(1)); // Simula P0 activo en el carril
         vp.update(40, 70, 50);
 
         let (ran_tx, ran_rx) = mpsc::channel::<u32>();
@@ -772,6 +847,79 @@ mod tests {
         pool.wake_all();
         assert_eq!(ran_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 203);
 
+        pool.shutdown();
+    }
+
+    #[test]
+    fn priority_pool_submit_batch_runs_all_alive_and_evicts_cancelled() {
+        let gen_counter = Arc::new(AtomicU64::new(1));
+        let vp = Arc::new(ViewportWindow::new_unbounded());
+        let pending_vis = Arc::new(AtomicUsize::new(0));
+        vp.update(10, 20, 15);
+
+        let (ran_tx, ran_rx) = mpsc::channel::<u32>();
+        let (cancel_tx, cancel_rx) = mpsc::channel::<u32>();
+
+        let pool = PriorityWorkerPool::new(
+            "test-batch",
+            2,
+            8,
+            pending_vis,
+            move |id: u32| {
+                let _ = ran_tx.send(id);
+            },
+            move |id: u32| {
+                let _ = cancel_tx.send(id);
+            },
+        );
+
+        let alive_tok = Some(ThumbCancelToken::for_viewport_row(
+            gen_counter.clone(),
+            1,
+            vp.clone(),
+            15,
+        ));
+        let stale_tok = Some(ThumbCancelToken::for_viewport_row(gen_counter, 1, vp, 99));
+
+        pool.submit_batch(vec![
+            (ThumbPriority::Visible, stale_tok, 1),
+            (ThumbPriority::Visible, alive_tok.clone(), 2),
+            (ThumbPriority::Visible, alive_tok, 3),
+        ]);
+
+        assert_eq!(cancel_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
+        let mut ran = vec![
+            ran_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            ran_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ];
+        ran.sort_unstable();
+        assert_eq!(ran, vec![2, 3]);
+
+        pool.shutdown();
+    }
+
+    #[test]
+    fn priority_pool_survives_worker_panic() {
+        let pending_vis = Arc::new(AtomicUsize::new(0));
+        let (ran_tx, ran_rx) = mpsc::channel();
+        let pool = PriorityWorkerPool::new(
+            "test-panic",
+            1,
+            2,
+            pending_vis,
+            move |id: u32| {
+                if id == 1 {
+                    panic!("test worker panic");
+                }
+                let _ = ran_tx.send(id);
+            },
+            |_| {},
+        );
+
+        pool.submit(ThumbPriority::Visible, None, 1);
+        pool.submit(ThumbPriority::Visible, None, 2);
+
+        assert_eq!(ran_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 2);
         pool.shutdown();
     }
 }

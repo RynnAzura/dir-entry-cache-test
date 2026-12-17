@@ -3,13 +3,13 @@ use crate::media_decode::{
     is_shell_only_path, is_svg_path, svg_usvg_options,
 };
 use exif::{In, Reader, Tag};
-use fast_image_resize::images::Image;
-use fast_image_resize::{PixelType, ResizeAlg, ResizeOptions, Resizer};
+use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::{DynamicImage, ImageReader, RgbImage, RgbaImage};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::cell::RefCell;
 use std::fs::{self, File};
-use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::mpsc;
 
@@ -21,10 +21,42 @@ const MAX_THUMB_IMAGE_DIM: u32 = 32_768;
 const MAX_JPEG_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PNG_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const JPEG_HEADER_READ_BYTES: usize = 128 * 1024;
+/// Límite máximo de un JPEG ya válido (IFD1 o archivo pequeño sin rotación) para guardarlo
+/// directo en L1.5/L2 sin pasar por `jpeg-encoder`.
+const MAX_PREENCODED_JPEG_BYTES: usize = 96 * 1024;
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 thread_local! {
     static THREAD_RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
+}
+
+/// Resultado de generación L3 con metadatos de opacidad y JPEG pre-codificado opcional
+/// para evitar recomprimir miniaturas EXIF IFD1 o JPEGs pequeños ya válidos.
+pub(super) struct GeneratedThumb {
+    pub thumb: DecodedThumb,
+    pub is_opaque: bool,
+    pub preencoded_jpeg: Option<Vec<u8>>,
+}
+
+impl GeneratedThumb {
+    #[inline]
+    fn opaque(thumb: DecodedThumb) -> Self {
+        Self {
+            thumb,
+            is_opaque: true,
+            preencoded_jpeg: None,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[inline]
+    fn maybe_alpha(thumb: DecodedThumb) -> Self {
+        Self {
+            thumb,
+            is_opaque: false,
+            preencoded_jpeg: None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -38,6 +70,55 @@ fn is_no_exif_path(path: &Path) -> bool {
             || e.eq_ignore_ascii_case("gif")
             || e.eq_ignore_ascii_case("ico")
     })
+}
+
+#[inline]
+fn is_jpeg_ext(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("jpg")
+            || e.eq_ignore_ascii_case("jpeg")
+            || e.eq_ignore_ascii_case("jpe")
+            || e.eq_ignore_ascii_case("jfif")
+    })
+}
+
+#[inline]
+fn is_png_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+}
+
+#[inline]
+fn read_exif_orientation(bytes: &[u8]) -> u32 {
+    let mut cur = Cursor::new(bytes);
+    Reader::new()
+        .read_from_container(&mut cur)
+        .ok()
+        .and_then(|exif| {
+            exif.get_field(Tag::Orientation, In::PRIMARY)
+                .and_then(|f| f.value.get_uint(0))
+        })
+        .unwrap_or(1)
+}
+
+#[inline]
+fn thumb_resize_options(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    is_opaque: bool,
+) -> ResizeOptions {
+    let downscale_ratio = (src_w / dst_w.max(1)).max(src_h / dst_h.max(1));
+    let filter = if downscale_ratio >= 2 {
+        FilterType::Box
+    } else {
+        FilterType::Bilinear
+    };
+    ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(filter))
+        .use_alpha(!is_opaque)
 }
 
 fn apply_orientation_rgb(img: RgbImage, orientation: u32) -> RgbImage {
@@ -54,18 +135,19 @@ fn apply_orientation_rgb(img: RgbImage, orientation: u32) -> RgbImage {
     }
 }
 
-fn resize_rgba_vec_to_thumb(
+fn resize_rgba_slice_to_thumb(
     src_w: u32,
     src_h: u32,
-    rgba: Vec<u8>,
+    rgba: &[u8],
     max_size: u32,
     orientation: u32,
+    is_opaque: bool,
 ) -> Result<DecodedThumb, String> {
     if src_w <= max_size && src_h <= max_size {
         if orientation <= 1 {
-            return Ok(DecodedThumb::from_rgba_slice(src_w, src_h, &rgba));
+            return Ok(DecodedThumb::from_rgba_slice(src_w, src_h, rgba));
         }
-        let img = RgbaImage::from_raw(src_w, src_h, rgba)
+        let img = RgbaImage::from_raw(src_w, src_h, rgba.to_vec())
             .ok_or_else(|| "Error construyendo imagen RGBA.".to_string())?;
         let oriented = apply_orientation_rgba(img, orientation);
         let (w, h) = oriented.dimensions();
@@ -77,7 +159,8 @@ fn resize_rgba_vec_to_thumb(
     let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
 
     let src_image =
-        Image::from_vec_u8(src_w, src_h, rgba, PixelType::U8x4).map_err(|e| e.to_string())?;
+        ImageRef::new(src_w, src_h, rgba, PixelType::U8x4).map_err(|e| e.to_string())?;
+    let options = thumb_resize_options(src_w, src_h, dst_w, dst_h, is_opaque);
 
     if orientation <= 1 {
         let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(dst_w, dst_h);
@@ -87,8 +170,6 @@ fn resize_rgba_vec_to_thumb(
                     .map_err(|e| e.to_string())?;
             THREAD_RESIZER.with(|cell| {
                 let mut resizer = cell.borrow_mut();
-                let options = ResizeOptions::new()
-                    .resize_alg(ResizeAlg::Convolution(fast_image_resize::FilterType::Bilinear));
                 resizer
                     .resize(&src_image, &mut dst_image, &options)
                     .map_err(|e| e.to_string())
@@ -103,8 +184,6 @@ fn resize_rgba_vec_to_thumb(
         let mut dst_image = Image::new(dst_w, dst_h, PixelType::U8x4);
         THREAD_RESIZER.with(|cell| {
             let mut resizer = cell.borrow_mut();
-            let options = ResizeOptions::new()
-                .resize_alg(ResizeAlg::Convolution(fast_image_resize::FilterType::Bilinear));
             resizer
                 .resize(&src_image, &mut dst_image, &options)
                 .map_err(|e| e.to_string())
@@ -117,18 +196,18 @@ fn resize_rgba_vec_to_thumb(
     }
 }
 
-fn resize_rgb_vec_to_thumb(
+fn resize_rgb_slice_to_thumb(
     src_w: u32,
     src_h: u32,
-    rgb: Vec<u8>,
+    rgb: &[u8],
     max_size: u32,
     orientation: u32,
 ) -> Result<DecodedThumb, String> {
     if src_w <= max_size && src_h <= max_size {
         if orientation <= 1 {
-            return Ok(DecodedThumb::from_rgb_slice(src_w, src_h, &rgb));
+            return Ok(DecodedThumb::from_rgb_slice(src_w, src_h, rgb));
         }
-        let img = RgbImage::from_raw(src_w, src_h, rgb)
+        let img = RgbImage::from_raw(src_w, src_h, rgb.to_vec())
             .ok_or_else(|| "Error construyendo imagen RGB.".to_string())?;
         let oriented = apply_orientation_rgb(img, orientation);
         let (w, h) = oriented.dimensions();
@@ -139,21 +218,23 @@ fn resize_rgb_vec_to_thumb(
     let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
     let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
 
-    let src_image =
-        Image::from_vec_u8(src_w, src_h, rgb, PixelType::U8x3).map_err(|e| e.to_string())?;
+    let src_image = ImageRef::new(src_w, src_h, rgb, PixelType::U8x3).map_err(|e| e.to_string())?;
     let mut dst_image = Image::new(dst_w, dst_h, PixelType::U8x3);
+    let options = thumb_resize_options(src_w, src_h, dst_w, dst_h, true);
 
     THREAD_RESIZER.with(|cell| {
         let mut resizer = cell.borrow_mut();
-        let options = ResizeOptions::new()
-            .resize_alg(ResizeAlg::Convolution(fast_image_resize::FilterType::Bilinear));
         resizer
             .resize(&src_image, &mut dst_image, &options)
             .map_err(|e| e.to_string())
     })?;
 
     if orientation <= 1 {
-        Ok(DecodedThumb::from_rgb_slice(dst_w, dst_h, dst_image.buffer()))
+        Ok(DecodedThumb::from_rgb_slice(
+            dst_w,
+            dst_h,
+            dst_image.buffer(),
+        ))
     } else {
         let small = RgbImage::from_raw(dst_w, dst_h, dst_image.into_vec())
             .ok_or_else(|| "Error construyendo miniatura RGB.".to_string())?;
@@ -169,34 +250,42 @@ fn finish_jpeg_decoded(
     orientation: u32,
 ) -> Result<DecodedThumb, String> {
     match decoded {
+        JpegDecoded::Direct(thumb) => Ok(thumb),
         JpegDecoded::Rgba {
             width,
             height,
             data,
-        } => resize_rgba_vec_to_thumb(width, height, data, max_size, orientation),
+        } => resize_rgba_slice_to_thumb(width, height, &data, max_size, orientation, true),
         JpegDecoded::Rgb {
             width,
             height,
             data,
-        } => resize_rgb_vec_to_thumb(width, height, data, max_size, orientation),
+        } => resize_rgb_slice_to_thumb(width, height, &data, max_size, orientation),
     }
 }
 
-fn resize_dyn_to_rgba(
+fn resize_dyn_to_generated(
     img: DynamicImage,
     max_size: u32,
     orientation: u32,
-) -> Result<DecodedThumb, String> {
+) -> Result<GeneratedThumb, String> {
     let src_w = img.width();
     let src_h = img.height();
 
     if img.color().has_alpha() {
         let rgba = img.into_rgba8();
-        return resize_rgba_vec_to_thumb(src_w, src_h, rgba.into_raw(), max_size, orientation);
+        let thumb =
+            resize_rgba_slice_to_thumb(src_w, src_h, rgba.as_raw(), max_size, orientation, false)?;
+        return Ok(GeneratedThumb {
+            thumb,
+            is_opaque: false,
+            preencoded_jpeg: None,
+        });
     }
 
     let rgb = img.into_rgb8();
-    resize_rgb_vec_to_thumb(src_w, src_h, rgb.into_raw(), max_size, orientation)
+    let thumb = resize_rgb_slice_to_thumb(src_w, src_h, rgb.as_raw(), max_size, orientation)?;
+    Ok(GeneratedThumb::opaque(thumb))
 }
 
 fn thumb_decode_limits() -> image::Limits {
@@ -209,12 +298,14 @@ fn thumb_decode_limits() -> image::Limits {
 
 /// Comprueba si la miniatura EXIF embebida (IFD1) tiene resolución suficiente y relación de aspecto
 /// compatible con la imagen principal (descarta miniaturas 160x120 borrosas o con barras negras).
+/// Si no necesita redimensionado ni rotación y pesa `<= 96 KB`, devuelve también los bytes JPEG originales
+/// para inyectarlos directo en L1.5 y L2 sin recomprimir.
 fn try_decode_exif_ifd1_thumb(
     exif: &exif::Exif,
     primary_orientation: u32,
     primary_info: Option<jpeg_codec::JpegInfo>,
     max_size: u32,
-) -> Option<DecodedThumb> {
+) -> Option<GeneratedThumb> {
     let off = exif
         .get_field(Tag::JPEGInterchangeFormat, In::THUMBNAIL)
         .and_then(|f| f.value.get_uint(0))? as usize;
@@ -264,16 +355,24 @@ fn try_decode_exif_ifd1_thumb(
 
     let direct = jpeg_codec::decode_to_thumb_rgba_direct(thumb_bytes).ok()?;
     if direct.width <= max_size && direct.height <= max_size && eff_orientation <= 1 {
-        return Some(direct);
+        let preencoded_jpeg =
+            (thumb_bytes.len() <= MAX_PREENCODED_JPEG_BYTES).then(|| thumb_bytes.to_vec());
+        return Some(GeneratedThumb {
+            thumb: direct,
+            is_opaque: true,
+            preencoded_jpeg,
+        });
     }
-    resize_rgba_vec_to_thumb(
+    let resized = resize_rgba_slice_to_thumb(
         direct.width,
         direct.height,
-        direct.as_rgba_bytes().to_vec(),
+        direct.as_rgba_bytes(),
         max_size,
         eff_orientation,
+        true,
     )
-    .ok()
+    .ok()?;
+    Some(GeneratedThumb::opaque(resized))
 }
 
 fn generate_jpeg_thumb_rgba(
@@ -282,13 +381,15 @@ fn generate_jpeg_thumb_rgba(
     file_len: u64,
     max_size: u32,
     cancel: Option<&ThumbCancelToken>,
-) -> Result<DecodedThumb, String> {
+) -> Result<GeneratedThumb, String> {
     if file_len > MAX_JPEG_FILE_BYTES {
         return Err("Archivo JPEG demasiado grande para miniatura.".to_string());
     }
 
-    // Leer EXIF (orientación + posible miniatura IFD1) usando solo la cabecera ya leída (<= 128 KB)
+    // Leer EXIF (orientación + posible miniatura IFD1) usando solo la cabecera ya leída (<= 128 KB).
+    // Solo parsear dimensiones SOF de la principal si existe miniatura IFD1 que validar.
     let mut orientation = 1u32;
+    let mut primary_info: Option<jpeg_codec::JpegInfo> = None;
     let mut exif_cur = Cursor::new(buf.as_slice());
     if let Ok(exif) = Reader::new().read_from_container(&mut exif_cur) {
         orientation = exif
@@ -296,11 +397,16 @@ fn generate_jpeg_thumb_rgba(
             .and_then(|f| f.value.get_uint(0))
             .unwrap_or(1);
 
-        let primary_info = jpeg_codec::read_info(&buf).ok();
-        if let Some(ifd1_thumb) =
-            try_decode_exif_ifd1_thumb(&exif, orientation, primary_info, max_size)
+        if exif
+            .get_field(Tag::JPEGInterchangeFormat, In::THUMBNAIL)
+            .is_some()
         {
-            return Ok(ifd1_thumb);
+            primary_info = jpeg_codec::read_info(&buf).ok();
+            if let Some(ifd1_thumb) =
+                try_decode_exif_ifd1_thumb(&exif, orientation, primary_info, max_size)
+            {
+                return Ok(ifd1_thumb);
+            }
         }
     }
 
@@ -319,16 +425,49 @@ fn generate_jpeg_thumb_rgba(
         return Err("stale".to_string());
     }
 
-    let decoded = jpeg_codec::decode_for_thumb_hybrid(&buf, max_size)?;
+    let decoded = jpeg_codec::decode_for_thumb_hybrid(&buf, max_size, orientation, primary_info)?;
     if cancel.is_some_and(|c| c.is_cancelled()) {
         return Err("stale".to_string());
     }
-    finish_jpeg_decoded(decoded, max_size, orientation)
+    let can_reuse_source_jpeg = matches!(decoded, JpegDecoded::Direct(_))
+        && orientation <= 1
+        && buf.len() <= MAX_PREENCODED_JPEG_BYTES;
+    let thumb = finish_jpeg_decoded(decoded, max_size, orientation)?;
+    Ok(GeneratedThumb {
+        thumb,
+        is_opaque: true,
+        preencoded_jpeg: can_reuse_source_jpeg.then_some(buf),
+    })
 }
 
-/// Decodifica PNG de 8 bits en Rust puro usando `zune-png` (inflate + filtros SIMD) directo a RGBA8.
+enum PngDecoded {
+    Rgba {
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+        is_opaque: bool,
+    },
+    Rgb {
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    },
+    LumaA {
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    },
+    Luma {
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    },
+}
+
+/// Decodifica PNG de 8 bits en Rust puro usando `zune-png` (inflate + filtros SIMD).
+/// Mantiene PNGs opacos en formatos compactos hasta redimensionarlos, evitando una expansión RGBA completa.
 /// Devuelve `None` para PNGs de 16 bits o formatos exóticos, activando el fallback seguro con `image`.
-fn decode_png_bytes_to_rgba_fast(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+fn decode_png_bytes_fast(bytes: &[u8]) -> Option<PngDecoded> {
     use zune_core::bit_depth::BitDepth;
     use zune_core::bytestream::ZCursor;
     use zune_core::colorspace::ColorSpace;
@@ -338,8 +477,7 @@ fn decode_png_bytes_to_rgba_fast(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 
     let options = DecoderOptions::new_fast()
         .set_max_width(MAX_THUMB_IMAGE_DIM as usize)
-        .set_max_height(MAX_THUMB_IMAGE_DIM as usize)
-        .png_set_add_alpha_channel(true);
+        .set_max_height(MAX_THUMB_IMAGE_DIM as usize);
 
     let mut decoder = PngDecoder::new_with_options(ZCursor::new(bytes), options);
     decoder.decode_headers().ok()?;
@@ -356,56 +494,145 @@ fn decode_png_bytes_to_rgba_fast(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     let pixel_count = (width as usize).checked_mul(height as usize)?;
-    let rgba_bytes = (pixel_count as u64).checked_mul(4)?;
-    if rgba_bytes > MAX_THUMB_DECODE_ALLOC_BYTES {
+    let cs = decoder.colorspace()?;
+    let bytes_per_pixel = match cs {
+        ColorSpace::RGBA => 4,
+        ColorSpace::RGB => 3,
+        ColorSpace::LumaA => 2,
+        ColorSpace::Luma => 1,
+        _ => 4,
+    };
+    let decoded_bytes = (pixel_count as u64).checked_mul(bytes_per_pixel)?;
+    if decoded_bytes > MAX_THUMB_DECODE_ALLOC_BYTES {
         return None;
     }
 
-    let cs = decoder.colorspace()?;
     let raw = match decoder.decode().ok()? {
         DecodingResult::U8(v) => v,
         _ => return None,
     };
 
     match cs {
-        ColorSpace::RGBA if raw.len() == pixel_count.checked_mul(4)? => Some((width, height, raw)),
-        ColorSpace::RGB if raw.len() == pixel_count.checked_mul(3)? => {
-            let mut rgba = vec![0u8; pixel_count.checked_mul(4)?];
-            let (src_px, _) = raw.as_chunks::<3>();
-            let (dst_px, _) = rgba.as_chunks_mut::<4>();
-            for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
-                dst[3] = 255;
-            }
-            Some((width, height, rgba))
-        }
-        ColorSpace::LumaA if raw.len() == pixel_count.checked_mul(2)? => {
-            let mut rgba = vec![0u8; pixel_count.checked_mul(4)?];
-            let (src_px, _) = raw.as_chunks::<2>();
-            let (dst_px, _) = rgba.as_chunks_mut::<4>();
-            for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
-                dst[0] = src[0];
-                dst[1] = src[0];
-                dst[2] = src[0];
-                dst[3] = src[1];
-            }
-            Some((width, height, rgba))
-        }
-        ColorSpace::Luma if raw.len() == pixel_count => {
-            let mut rgba = vec![0u8; pixel_count.checked_mul(4)?];
-            let (dst_px, _) = rgba.as_chunks_mut::<4>();
-            for (&y, dst) in raw.iter().zip(dst_px.iter_mut()) {
-                dst[0] = y;
-                dst[1] = y;
-                dst[2] = y;
-                dst[3] = 255;
-            }
-            Some((width, height, rgba))
-        }
+        ColorSpace::RGBA if raw.len() == pixel_count.checked_mul(4)? => Some(PngDecoded::Rgba {
+            width,
+            height,
+            data: raw,
+            is_opaque: false,
+        }),
+        ColorSpace::RGB if raw.len() == pixel_count.checked_mul(3)? => Some(PngDecoded::Rgb {
+            width,
+            height,
+            data: raw,
+        }),
+        ColorSpace::LumaA if raw.len() == pixel_count.checked_mul(2)? => Some(PngDecoded::LumaA {
+            width,
+            height,
+            data: raw,
+        }),
+        ColorSpace::Luma if raw.len() == pixel_count => Some(PngDecoded::Luma {
+            width,
+            height,
+            data: raw,
+        }),
         _ => None,
     }
+}
+
+fn resize_gray_components_to_thumb(
+    src_w: u32,
+    src_h: u32,
+    data: &[u8],
+    max_size: u32,
+    orientation: u32,
+    has_alpha: bool,
+) -> Result<DecodedThumb, String> {
+    let channels = if has_alpha { 2usize } else { 1usize };
+    let expected_len = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|pixels| pixels.checked_mul(channels))
+        .ok_or_else(|| "Desbordamiento de dimensiones PNG.".to_string())?;
+    if data.len() != expected_len {
+        return Err("Tamaño de buffer PNG en escala de grises inesperado.".to_string());
+    }
+
+    let (dst_w, dst_h, small_data) = if src_w <= max_size && src_h <= max_size {
+        (src_w, src_h, data.to_vec())
+    } else {
+        let scale = (max_size as f32 / src_w.max(src_h) as f32).min(1.0);
+        let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
+        let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
+        let pixel_type = if has_alpha {
+            PixelType::U8x2
+        } else {
+            PixelType::U8
+        };
+        let src_image = ImageRef::new(src_w, src_h, data, pixel_type).map_err(|e| e.to_string())?;
+        let mut dst_image = Image::new(dst_w, dst_h, pixel_type);
+        let options = thumb_resize_options(src_w, src_h, dst_w, dst_h, !has_alpha);
+        THREAD_RESIZER.with(|cell| {
+            let mut resizer = cell.borrow_mut();
+            resizer
+                .resize(&src_image, &mut dst_image, &options)
+                .map_err(|e| e.to_string())
+        })?;
+        (dst_w, dst_h, dst_image.into_vec())
+    };
+
+    let rgba_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "Desbordamiento de buffer RGBA PNG.".to_string())?;
+    let mut rgba = vec![0u8; rgba_len];
+    if has_alpha {
+        let (src_px, _) = small_data.as_chunks::<2>();
+        let (dst_px, _) = rgba.as_chunks_mut::<4>();
+        for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
+            dst[0] = src[0];
+            dst[1] = src[0];
+            dst[2] = src[0];
+            dst[3] = src[1];
+        }
+    } else {
+        let (dst_px, _) = rgba.as_chunks_mut::<4>();
+        for (&gray, dst) in small_data.iter().zip(dst_px.iter_mut()) {
+            dst[0] = gray;
+            dst[1] = gray;
+            dst[2] = gray;
+            dst[3] = 255;
+        }
+    }
+
+    if orientation <= 1 {
+        return Ok(DecodedThumb::from_rgba_vec(dst_w, dst_h, rgba));
+    }
+    let oriented = apply_orientation_rgba(
+        RgbaImage::from_raw(dst_w, dst_h, rgba)
+            .ok_or_else(|| "Error construyendo miniatura RGBA.".to_string())?,
+        orientation,
+    );
+    let (width, height) = oriented.dimensions();
+    Ok(DecodedThumb::from_rgba_vec(
+        width,
+        height,
+        oriented.into_raw(),
+    ))
+}
+
+fn decode_with_image_reader<R: BufRead + Seek>(
+    reader: R,
+    max_size: u32,
+    orientation: u32,
+    cancel: Option<&ThumbCancelToken>,
+) -> Result<GeneratedThumb, String> {
+    let mut img_reader = ImageReader::new(reader)
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    img_reader.limits(thumb_decode_limits());
+    let img = img_reader.decode().map_err(|e| e.to_string())?;
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return Err("stale".to_string());
+    }
+    resize_dyn_to_generated(img, max_size, orientation)
 }
 
 fn generate_png_thumb_rgba(
@@ -415,7 +642,7 @@ fn generate_png_thumb_rgba(
     max_size: u32,
     orientation: u32,
     cancel: Option<&ThumbCancelToken>,
-) -> Result<DecodedThumb, String> {
+) -> Result<GeneratedThumb, String> {
     if file_len > MAX_PNG_FILE_BYTES {
         return Err("Archivo PNG demasiado grande para miniatura.".to_string());
     }
@@ -428,98 +655,200 @@ fn generate_png_thumb_rgba(
         return Err("stale".to_string());
     }
 
-    if let Some((w, h, rgba)) = decode_png_bytes_to_rgba_fast(&buf) {
+    if let Some(decoded) = decode_png_bytes_fast(&buf) {
         if cancel.is_some_and(|c| c.is_cancelled()) {
             return Err("stale".to_string());
         }
-        return resize_rgba_vec_to_thumb(w, h, rgba, max_size, orientation);
+        return match decoded {
+            PngDecoded::Rgba {
+                width,
+                height,
+                data,
+                is_opaque,
+            } => {
+                let thumb = resize_rgba_slice_to_thumb(
+                    width,
+                    height,
+                    &data,
+                    max_size,
+                    orientation,
+                    is_opaque,
+                )?;
+                Ok(GeneratedThumb {
+                    thumb,
+                    is_opaque,
+                    preencoded_jpeg: None,
+                })
+            }
+            PngDecoded::Rgb {
+                width,
+                height,
+                data,
+            } => {
+                let thumb = resize_rgb_slice_to_thumb(width, height, &data, max_size, orientation)?;
+                Ok(GeneratedThumb::opaque(thumb))
+            }
+            PngDecoded::LumaA {
+                width,
+                height,
+                data,
+            } => Ok(GeneratedThumb {
+                thumb: resize_gray_components_to_thumb(
+                    width,
+                    height,
+                    &data,
+                    max_size,
+                    orientation,
+                    true,
+                )?,
+                is_opaque: false,
+                preencoded_jpeg: None,
+            }),
+            PngDecoded::Luma {
+                width,
+                height,
+                data,
+            } => Ok(GeneratedThumb::opaque(resize_gray_components_to_thumb(
+                width,
+                height,
+                &data,
+                max_size,
+                orientation,
+                false,
+            )?)),
+        };
     }
 
     // Fallback seguro con el crate `image` (PNGs de 16 bits o variantes exóticas), reutilizando `buf` en RAM.
-    let mut img_reader = ImageReader::new(Cursor::new(buf))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
-    img_reader.limits(thumb_decode_limits());
-    let img = img_reader.decode().map_err(|e| e.to_string())?;
-    if cancel.is_some_and(|c| c.is_cancelled()) {
-        return Err("stale".to_string());
-    }
-    resize_dyn_to_rgba(img, max_size, orientation)
+    decode_with_image_reader(Cursor::new(buf), max_size, orientation, cancel)
 }
 
 fn generate_image_thumb_rgba(
     source: &Path,
     max_size: u32,
     cancel: Option<&ThumbCancelToken>,
-) -> Result<DecodedThumb, String> {
+) -> Result<GeneratedThumb, String> {
     if cancel.is_some_and(|c| c.is_cancelled()) {
         return Err("stale".to_string());
     }
     let mut file = File::open(source).map_err(|e| e.to_string())?;
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_len == 0 {
+        return Err("Archivo de imagen vacío.".to_string());
+    }
 
-    // Leer un primer bloque de cabecera para detectar JPEG por firma real (FF D8 FF)
-    // y reutilizarlo sin doble lectura para EXIF / IFD1.
-    let head_cap = (file_len as usize).clamp(16, JPEG_HEADER_READ_BYTES);
-    let mut head = vec![0u8; head_cap];
-    let mut head_read = 0usize;
-    while head_read < head.len() {
-        let n = file.read(&mut head[head_read..]).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
+    // Ruta 1: extensión JPEG -> leer solo cabecera (<= 128 KB) sin inicializar a cero para intentar IFD1 primero.
+    if is_jpeg_ext(source) {
+        let head_cap = (file_len as usize).min(JPEG_HEADER_READ_BYTES);
+        let mut head = Vec::with_capacity(head_cap);
+        file.by_ref()
+            .take(head_cap as u64)
+            .read_to_end(&mut head)
+            .map_err(|e| e.to_string())?;
+        if head.len() >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF {
+            return generate_jpeg_thumb_rgba(file, head, file_len, max_size, cancel);
         }
-        head_read += n;
+        if head.starts_with(&PNG_MAGIC) {
+            let orientation = read_exif_orientation(&head);
+            return generate_png_thumb_rgba(file, head, file_len, max_size, orientation, cancel);
+        }
+        let orientation = read_exif_orientation(&head);
+        if (head.len() as u64) >= file_len {
+            return decode_with_image_reader(Cursor::new(head), max_size, orientation, cancel);
+        }
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        return decode_with_image_reader(
+            BufReader::with_capacity(64 * 1024, file),
+            max_size,
+            orientation,
+            cancel,
+        );
     }
-    head.truncate(head_read);
 
-    if head.len() >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF {
-        return generate_jpeg_thumb_rgba(file, head, file_len, max_size, cancel);
+    // Ruta 2: extensión PNG (<= 128 MB) -> 1 sola reserva exacta y 1 lectura sin realocar.
+    if is_png_ext(source) && file_len <= MAX_PNG_FILE_BYTES {
+        let mut buf = Vec::with_capacity(file_len as usize);
+        file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err("stale".to_string());
+        }
+        if buf.starts_with(&PNG_MAGIC) {
+            let orientation = read_exif_orientation(&buf);
+            return generate_png_thumb_rgba(file, buf, file_len, max_size, orientation, cancel);
+        }
+        if buf.len() >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF {
+            return generate_jpeg_thumb_rgba(file, buf, file_len, max_size, cancel);
+        }
+        let orientation = read_exif_orientation(&buf);
+        return decode_with_image_reader(Cursor::new(buf), max_size, orientation, cancel);
     }
 
-    // Otros formatos raster (PNG, WebP, GIF, BMP, TIFF, ICO):
-    // saltar por completo el parseo EXIF en formatos que no lo usan (BMP, GIF, ICO).
-    let orientation = if is_no_exif_path(source) {
-        1
+    // Ruta 3: archivos pequeños (<= 128 KB) -> 1 lectura completa a RAM, 0 `seek(0)` y 0 `BufReader`.
+    if file_len <= JPEG_HEADER_READ_BYTES as u64 {
+        let mut buf = Vec::with_capacity(file_len as usize);
+        file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        if buf.len() >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF {
+            return generate_jpeg_thumb_rgba(file, buf, file_len, max_size, cancel);
+        }
+        if buf.starts_with(&PNG_MAGIC) {
+            let orientation = read_exif_orientation(&buf);
+            return generate_png_thumb_rgba(file, buf, file_len, max_size, orientation, cancel);
+        }
+        let orientation = if is_no_exif_path(source) {
+            1
+        } else {
+            read_exif_orientation(&buf)
+        };
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err("stale".to_string());
+        }
+        return decode_with_image_reader(Cursor::new(buf), max_size, orientation, cancel);
+    }
+
+    // Ruta 4: WebP/GIF/BMP/TIFF/ICO > 128 KB -> `fill_buf()` inspecciona cabecera sin avanzar el cursor;
+    // `ImageReader` consume esos mismos bytes en RAM sin `seek(0)` ni doble lectura (GIF animado solo lee frame 0).
+    let buf_cap = if is_no_exif_path(source) {
+        64 * 1024
     } else {
-        let mut exif_cur = Cursor::new(head.as_slice());
-        Reader::new()
-            .read_from_container(&mut exif_cur)
-            .ok()
-            .and_then(|exif| {
-                exif.get_field(Tag::Orientation, In::PRIMARY)
-                    .and_then(|f| f.value.get_uint(0))
-            })
-            .unwrap_or(1)
+        JPEG_HEADER_READ_BYTES
+    };
+    let mut reader = BufReader::with_capacity(buf_cap, file);
+    let (is_jpeg, is_png, orientation) = {
+        let peek = reader.fill_buf().map_err(|e| e.to_string())?;
+        let is_jpeg = peek.len() >= 3 && peek[0] == 0xFF && peek[1] == 0xD8 && peek[2] == 0xFF;
+        let is_png = !is_jpeg && peek.starts_with(&PNG_MAGIC);
+        let orientation = if is_jpeg || is_png || is_no_exif_path(source) {
+            1
+        } else {
+            read_exif_orientation(peek)
+        };
+        (is_jpeg, is_png, orientation)
     };
 
     if cancel.is_some_and(|c| c.is_cancelled()) {
         return Err("stale".to_string());
     }
 
-    if head.starts_with(&PNG_MAGIC) {
-        return generate_png_thumb_rgba(file, head, file_len, max_size, orientation, cancel);
+    if is_jpeg || is_png {
+        let head = reader.buffer().to_vec();
+        let consumed = head.len();
+        reader.consume(consumed);
+        let file = reader.into_inner();
+        if is_jpeg {
+            return generate_jpeg_thumb_rgba(file, head, file_len, max_size, cancel);
+        }
+        let png_orientation = read_exif_orientation(&head);
+        return generate_png_thumb_rgba(file, head, file_len, max_size, png_orientation, cancel);
     }
 
-    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
-
-    let mut img_reader = ImageReader::new(reader)
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
-    img_reader.limits(thumb_decode_limits());
-    let img = img_reader.decode().map_err(|e| e.to_string())?;
-
-    if cancel.is_some_and(|c| c.is_cancelled()) {
-        return Err("stale".to_string());
-    }
-    resize_dyn_to_rgba(img, max_size, orientation)
+    decode_with_image_reader(reader, max_size, orientation, cancel)
 }
 
 fn generate_svg_thumb_rgba(
     source: &Path,
     max_size: u32,
     cancel: Option<&ThumbCancelToken>,
-) -> Result<DecodedThumb, String> {
+) -> Result<GeneratedThumb, String> {
     if cancel.is_some_and(|c| c.is_cancelled()) {
         return Err("stale".to_string());
     }
@@ -548,7 +877,7 @@ fn generate_svg_thumb_rgba(
         resvg::tiny_skia::Transform::from_scale(out_w as f32 / src_w, out_h as f32 / src_h);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-    // Compone alfa premultiplicado sobre #1d1d22 directo en RGBA8
+    // Compone alfa premultiplicado sobre #1d1d22 directo en RGBA8 (resultado 100% opaco)
     let raw = pixmap.data();
     let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(out_w, out_h);
     let dst = pixels.make_mut_bytes();
@@ -562,18 +891,18 @@ fn generate_svg_thumb_rgba(
         out[3] = 255;
     }
 
-    Ok(DecodedThumb {
+    Ok(GeneratedThumb::opaque(DecodedThumb {
         width: out_w,
         height: out_h,
         pixels,
-    })
+    }))
 }
 
 fn generate_raw_embedded_rgba(
     source: &Path,
     max_size: u32,
     cancel: Option<&ThumbCancelToken>,
-) -> Result<DecodedThumb, String> {
+) -> Result<GeneratedThumb, String> {
     if cancel.is_some_and(|c| c.is_cancelled()) {
         return Err("stale".to_string());
     }
@@ -581,11 +910,19 @@ fn generate_raw_embedded_rgba(
     if cancel.is_some_and(|c| c.is_cancelled()) {
         return Err("stale".to_string());
     }
-    let decoded = jpeg_codec::decode_for_thumb_hybrid(&jpeg_data, max_size)?;
+    let decoded = jpeg_codec::decode_for_thumb_hybrid(&jpeg_data, max_size, orientation, None)?;
     if cancel.is_some_and(|c| c.is_cancelled()) {
         return Err("stale".to_string());
     }
-    finish_jpeg_decoded(decoded, max_size, orientation)
+    let can_reuse_jpeg = matches!(decoded, JpegDecoded::Direct(_))
+        && orientation <= 1
+        && jpeg_data.len() <= MAX_PREENCODED_JPEG_BYTES;
+    let thumb = finish_jpeg_decoded(decoded, max_size, orientation)?;
+    Ok(GeneratedThumb {
+        thumb,
+        is_opaque: true,
+        preencoded_jpeg: can_reuse_jpeg.then_some(jpeg_data),
+    })
 }
 
 /// Parsea una salida raw PAM (`P7`) de FFmpeg directo a `DecodedThumb` sin recomprimir a MJPEG.
@@ -767,22 +1104,26 @@ fn run_ffmpeg_with_timeout(
     }
 }
 
-/// Construye los argumentos de FFmpeg para extraer 1 fotograma raw PAM (RGBA8).
-/// - `keyframe_only = true`: usa `-skip_frame nokey -noaccurate_seek` para máxima velocidad.
-/// - `keyframe_only = false`: fallback de compatibilidad para videos con 1 solo keyframe o intra-refresh.
+/// Construye los argumentos de FFmpeg para extraer 1 fotograma raw PAM (RGB24).
+/// - `keyframe_only = true`: usa `-probesize`/`-analyzeduration` acotados + `-skip_frame nokey -noaccurate_seek`.
+/// - `keyframe_only = false`: fallback de compatibilidad con probing completo para videos con 1 solo keyframe o intra-refresh.
 fn build_ffmpeg_thumb_args(
     source: &Path,
     scale_filter: &str,
     timestamp: Option<&str>,
     keyframe_only: bool,
 ) -> Vec<std::ffi::OsString> {
-    let mut args: Vec<std::ffi::OsString> = Vec::with_capacity(28);
+    let mut args: Vec<std::ffi::OsString> = Vec::with_capacity(34);
     args.push("-loglevel".into());
     args.push("error".into());
     args.push("-nostdin".into());
     args.push("-threads".into());
     args.push("1".into());
     if keyframe_only {
+        args.push("-probesize".into());
+        args.push("65536".into());
+        args.push("-analyzeduration".into());
+        args.push("150000".into());
         args.push("-skip_frame".into());
         args.push("nokey".into());
         args.push("-noaccurate_seek".into());
@@ -808,7 +1149,7 @@ fn build_ffmpeg_thumb_args(
         "-vcodec",
         "pam",
         "-pix_fmt",
-        "rgba",
+        "rgb24",
         "pipe:1",
     ] {
         args.push(arg.into());
@@ -816,7 +1157,7 @@ fn build_ffmpeg_thumb_args(
     args
 }
 
-/// Extrae un único fotograma en formato raw PAM (RGBA8 sin re-encode MJPEG) por stdout (`image2pipe`).
+/// Extrae un único fotograma en formato raw PAM (RGB24 sin re-encode MJPEG) por stdout (`image2pipe`).
 /// Intenta en orden:
 /// 1) keyframe rápido en `00:00:01` (evita pantallas negras iniciales),
 /// 2) keyframe rápido en `00:00:00` (videos cortos < 1 s con keyframe en t=0),
@@ -825,9 +1166,9 @@ fn generate_ffmpeg_rgba(
     source: &Path,
     max_size: u32,
     cancel: Option<&ThumbCancelToken>,
-) -> Result<DecodedThumb, String> {
+) -> Result<GeneratedThumb, String> {
     let scale_filter = format!(
-        "scale={0}:{0}:force_original_aspect_ratio=decrease",
+        "scale={0}:{0}:force_original_aspect_ratio=decrease:flags=fast_bilinear",
         max_size
     );
 
@@ -858,7 +1199,7 @@ fn generate_ffmpeg_rgba(
         match run_ffmpeg_with_timeout(cmd, std::time::Duration::from_secs(12), cancel) {
             Ok(bytes) => {
                 if let Some(thumb) = decode_pam_bytes_to_rgba(&bytes) {
-                    return Ok(thumb);
+                    return Ok(GeneratedThumb::opaque(thumb));
                 }
             }
             Err(e)
@@ -886,7 +1227,7 @@ pub(super) fn generate_thumb_rgba_sync(
     media_type: &str,
     max_size: u32,
     cancel: Option<&ThumbCancelToken>,
-) -> Result<DecodedThumb, String> {
+) -> Result<GeneratedThumb, String> {
     if cancel.is_some_and(|c| c.is_cancelled()) {
         return Err("stale".to_string());
     }
@@ -902,7 +1243,8 @@ pub(super) fn generate_thumb_rgba_sync(
                 Err(_raw_err) => {
                     #[cfg(target_os = "windows")]
                     {
-                        return crate::win_shell::generate_thumb(source, max_size, cancel.cloned());
+                        return crate::win_shell::generate_thumb(source, max_size, cancel.cloned())
+                            .map(GeneratedThumb::maybe_alpha);
                     }
                     #[cfg(not(target_os = "windows"))]
                     {
@@ -916,6 +1258,7 @@ pub(super) fn generate_thumb_rgba_sync(
         {
             if is_shell_only_path(source) || crate::scanner::is_cloud_placeholder_file(source) {
                 crate::win_shell::generate_thumb(source, max_size, cancel.cloned())
+                    .map(GeneratedThumb::maybe_alpha)
             } else {
                 // Ruta nativa directa en Rust para JPEG/PNG/WebP/GIF/BMP/TIFF/ICO:
                 // evita el cuello de botella de los 4 hilos COM STA de Windows Shell y la
@@ -923,7 +1266,8 @@ pub(super) fn generate_thumb_rgba_sync(
                 match generate_image_thumb_rgba(source, max_size, cancel) {
                     Ok(t) => Ok(t),
                     Err(e) if e == "stale" => Err(e),
-                    Err(_) => crate::win_shell::generate_thumb(source, max_size, cancel.cloned()),
+                    Err(_) => crate::win_shell::generate_thumb(source, max_size, cancel.cloned())
+                        .map(GeneratedThumb::maybe_alpha),
                 }
             }
         }
@@ -938,7 +1282,9 @@ pub(super) fn generate_thumb_rgba_sync(
             // Si hay hit con resolución suficiente, evita el coste de `CreateProcessW` + apertura de contenedor en FFmpeg.
             let min_usable_side = (max_size / 2).clamp(128, 256);
             match crate::win_shell::generate_thumb_cache_only(source, max_size, cancel.cloned()) {
-                Ok(t) if t.width.max(t.height) >= min_usable_side => return Ok(t),
+                Ok(t) if t.width.max(t.height) >= min_usable_side => {
+                    return Ok(GeneratedThumb::opaque(t));
+                }
                 Err(e) if e == "stale" => return Err(e),
                 _ => {}
             }
@@ -948,7 +1294,8 @@ pub(super) fn generate_thumb_rgba_sync(
             match generate_ffmpeg_rgba(source, max_size, cancel) {
                 Ok(t) => Ok(t),
                 Err(e) if e == "stale" => Err(e),
-                Err(_) => crate::win_shell::generate_thumb(source, max_size, cancel.cloned()),
+                Err(_) => crate::win_shell::generate_thumb(source, max_size, cancel.cloned())
+                    .map(GeneratedThumb::opaque),
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -959,8 +1306,8 @@ pub(super) fn generate_thumb_rgba_sync(
 }
 
 /// Codifica RGBA8 a JPEG para la caché L2 delegando en el módulo encapsulado `jpeg_codec`.
-pub(super) fn encode_rgba_to_jpg_sync(thumb: &DecodedThumb) -> Option<Vec<u8>> {
-    jpeg_codec::encode_thumb_to_jpeg(thumb)
+pub(super) fn encode_rgba_to_jpg_sync(thumb: &DecodedThumb, is_opaque: bool) -> Option<Vec<u8>> {
+    jpeg_codec::encode_thumb_to_jpeg(thumb, is_opaque)
 }
 
 /// Decodifica bytes JPEG de caché L2 directo a RGBA8 en 1 sola pasada SIMD (`zune-jpeg`).
@@ -975,7 +1322,8 @@ mod tests {
 
     #[test]
     fn decode_pam_bytes_to_rgba_parses_rgba_and_rgb_payloads() {
-        let mut pam4 = b"P7\nWIDTH 2\nHEIGHT 2\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n".to_vec();
+        let mut pam4 =
+            b"P7\nWIDTH 2\nHEIGHT 2\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n".to_vec();
         pam4.extend_from_slice(&[
             10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
         ]);
@@ -983,7 +1331,8 @@ mod tests {
         assert_eq!((thumb4.width, thumb4.height), (2, 2));
         assert_eq!(&thumb4.as_rgba_bytes()[0..4], &[10, 20, 30, 255]);
 
-        let mut pam3 = b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nTUPLTYPE RGB\nENDHDR\n".to_vec();
+        let mut pam3 =
+            b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nTUPLTYPE RGB\nENDHDR\n".to_vec();
         pam3.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
         let thumb3 = decode_pam_bytes_to_rgba(&pam3).expect("parse PAM RGB");
         assert_eq!((thumb3.width, thumb3.height), (2, 1));
@@ -994,20 +1343,26 @@ mod tests {
     fn ffmpeg_args_include_fast_keyframe_and_compatible_fallback_without_skip_frame() {
         let fast = build_ffmpeg_thumb_args(
             Path::new("clip.mp4"),
-            "scale=400:400:force_original_aspect_ratio=decrease",
+            "scale=400:400:force_original_aspect_ratio=decrease:flags=fast_bilinear",
             Some("00:00:01"),
             true,
         );
-        let fast_s: Vec<String> = fast.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        let fast_s: Vec<String> = fast
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(fast_s.contains(&"-probesize".to_string()));
+        assert!(fast_s.contains(&"-analyzeduration".to_string()));
         assert!(fast_s.contains(&"-skip_frame".to_string()));
         assert!(fast_s.contains(&"nokey".to_string()));
         assert!(fast_s.contains(&"-noaccurate_seek".to_string()));
         assert!(fast_s.contains(&"-ss".to_string()));
         assert!(fast_s.contains(&"pam".to_string()));
+        assert!(fast_s.contains(&"rgb24".to_string()));
 
         let fallback = build_ffmpeg_thumb_args(
             Path::new("clip.mp4"),
-            "scale=400:400:force_original_aspect_ratio=decrease",
+            "scale=400:400:force_original_aspect_ratio=decrease:flags=fast_bilinear",
             None,
             false,
         );
@@ -1015,11 +1370,13 @@ mod tests {
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
+        assert!(!fb_s.contains(&"-probesize".to_string()));
         assert!(!fb_s.contains(&"-skip_frame".to_string()));
         assert!(!fb_s.contains(&"-ss".to_string()));
         assert!(fb_s.contains(&"-an".to_string()));
         assert!(fb_s.contains(&"-threads".to_string()));
         assert!(fb_s.contains(&"pam".to_string()));
+        assert!(fb_s.contains(&"rgb24".to_string()));
     }
 
     #[test]
@@ -1094,16 +1451,34 @@ mod tests {
         fs::write(&path, &combined).unwrap();
 
         // Para max_size=400 (min_acceptable=300), debe usar la miniatura IFD1 azul (320x240)
-        let t_fast = generate_image_thumb_rgba(&path, 400, None).expect("decode via IFD1");
+        // y reutilizar sus bytes JPEG sin recomprimir (`preencoded_jpeg.is_some()`).
+        let g_fast = generate_image_thumb_rgba(&path, 400, None).expect("decode via IFD1");
+        assert!(g_fast.is_opaque);
+        assert_eq!(
+            g_fast.preencoded_jpeg.as_deref(),
+            Some(thumb_jpg.as_slice())
+        );
+        let t_fast = g_fast.thumb;
         assert_eq!((t_fast.width, t_fast.height), (320, 240));
         let p = &t_fast.as_rgba_bytes()[0..4];
-        assert!(p[2] > 180 && p[1] < 60, "debe venir de IFD1 azul, obtenido {:?}", p);
+        assert!(
+            p[2] > 180 && p[1] < 60,
+            "debe venir de IFD1 azul, obtenido {:?}",
+            p
+        );
 
         // Para max_size=600 (min_acceptable=450 > 320), debe descartar IFD1 y decodificar la principal verde
-        let t_main = generate_image_thumb_rgba(&path, 600, None).expect("decode main image");
+        let g_main = generate_image_thumb_rgba(&path, 600, None).expect("decode main image");
+        assert!(g_main.is_opaque);
+        assert!(g_main.preencoded_jpeg.is_none());
+        let t_main = g_main.thumb;
         assert_eq!((t_main.width, t_main.height), (600, 450));
         let pm = &t_main.as_rgba_bytes()[0..4];
-        assert!(pm[1] > 180 && pm[2] < 60, "debe venir de imagen principal verde, obtenido {:?}", pm);
+        assert!(
+            pm[1] > 180 && pm[2] < 60,
+            "debe venir de imagen principal verde, obtenido {:?}",
+            pm
+        );
 
         let _ = fs::remove_file(&path);
     }
@@ -1113,29 +1488,102 @@ mod tests {
         use image::ImageEncoder;
         use image::codecs::png::PngEncoder;
 
-        // 1) PNG opaco RGB8 -> zune-png debe producir RGBA8 con alpha = 255
+        // 1) PNG opaco RGB8 -> zune-png debe mantenerse en RGB8 (sin expandir a 4 canales)
         let mut rgb_png = Vec::new();
         let rgb_img = RgbImage::from_pixel(16, 12, image::Rgb([30, 140, 210]));
         PngEncoder::new(&mut rgb_png)
             .write_image(rgb_img.as_raw(), 16, 12, image::ExtendedColorType::Rgb8)
             .unwrap();
-        let (w1, h1, rgba1) = decode_png_bytes_to_rgba_fast(&rgb_png).expect("zune-png RGB8");
-        assert_eq!((w1, h1), (16, 12));
-        assert_eq!(&rgba1[0..4], &[30, 140, 210, 255]);
+        match decode_png_bytes_fast(&rgb_png).expect("zune-png RGB8") {
+            PngDecoded::Rgb {
+                width,
+                height,
+                data,
+            } => {
+                assert_eq!((width, height), (16, 12));
+                assert_eq!(&data[0..3], &[30, 140, 210]);
+            }
+            _ => panic!("esperado PngDecoded::Rgb para PNG RGB8 opaco"),
+        }
 
-        // 2) PNG con canal alfa RGBA8 -> preserva transparencia exacta
+        // 2) PNG con canal alfa RGBA8 -> preserva transparencia exacta (`is_opaque == false`)
         let mut rgba_png = Vec::new();
         let mut rgba_img = RgbaImage::from_pixel(8, 8, image::Rgba([200, 50, 90, 128]));
         rgba_img.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
         PngEncoder::new(&mut rgba_png)
             .write_image(rgba_img.as_raw(), 8, 8, image::ExtendedColorType::Rgba8)
             .unwrap();
-        let (w2, h2, rgba2) = decode_png_bytes_to_rgba_fast(&rgba_png).expect("zune-png RGBA8");
-        assert_eq!((w2, h2), (8, 8));
-        assert_eq!(&rgba2[0..4], &[0, 0, 0, 0]);
-        assert_eq!(&rgba2[4..8], &[200, 50, 90, 128]);
+        match decode_png_bytes_fast(&rgba_png).expect("zune-png RGBA8") {
+            PngDecoded::Rgba {
+                width,
+                height,
+                data,
+                is_opaque,
+            } => {
+                assert_eq!((width, height), (8, 8));
+                assert!(!is_opaque);
+                assert_eq!(&data[0..4], &[0, 0, 0, 0]);
+                assert_eq!(&data[4..8], &[200, 50, 90, 128]);
+            }
+            _ => panic!("esperado PngDecoded::Rgba para PNG con alfa"),
+        }
 
-        // 3) PNG 16-bit -> zune-png fast-path devuelve None y `generate_image_thumb_rgba` cae al fallback `image`
+        // 3) PNG gris y gris-alfa conservan sus canales compactos hasta después del redimensionado.
+        let gray_width = 1024;
+        let gray_height = 512;
+        let mut gray_png = Vec::new();
+        let gray_data = vec![42u8; gray_width * gray_height];
+        PngEncoder::new(&mut gray_png)
+            .write_image(
+                &gray_data,
+                gray_width as u32,
+                gray_height as u32,
+                image::ExtendedColorType::L8,
+            )
+            .unwrap();
+        match decode_png_bytes_fast(&gray_png).expect("zune-png gris") {
+            PngDecoded::Luma {
+                width,
+                height,
+                data,
+            } => {
+                assert_eq!((width, height), (gray_width as u32, gray_height as u32));
+                assert_eq!(data.len(), gray_width * gray_height);
+                let thumb =
+                    resize_gray_components_to_thumb(width, height, &data, 256, 1, false).unwrap();
+                assert_eq!((thumb.width, thumb.height), (256, 128));
+                assert_eq!(&thumb.as_rgba_bytes()[0..4], &[42, 42, 42, 255]);
+            }
+            _ => panic!("esperado PngDecoded::Luma para PNG gris"),
+        }
+
+        let mut gray_alpha_png = Vec::new();
+        let gray_alpha_data = [64u8, 128].repeat(gray_width * gray_height);
+        PngEncoder::new(&mut gray_alpha_png)
+            .write_image(
+                &gray_alpha_data,
+                gray_width as u32,
+                gray_height as u32,
+                image::ExtendedColorType::La8,
+            )
+            .unwrap();
+        match decode_png_bytes_fast(&gray_alpha_png).expect("zune-png gris-alfa") {
+            PngDecoded::LumaA {
+                width,
+                height,
+                data,
+            } => {
+                assert_eq!((width, height), (gray_width as u32, gray_height as u32));
+                assert_eq!(data.len(), gray_width * gray_height * 2);
+                let thumb =
+                    resize_gray_components_to_thumb(width, height, &data, 256, 1, true).unwrap();
+                assert_eq!((thumb.width, thumb.height), (256, 128));
+                assert_eq!(&thumb.as_rgba_bytes()[0..4], &[64, 64, 64, 128]);
+            }
+            _ => panic!("esperado PngDecoded::LumaA para PNG gris-alfa"),
+        }
+
+        // 4) PNG 16-bit -> zune-png fast-path devuelve None y `generate_image_thumb_rgba` cae al fallback `image`
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let path16 = std::env::temp_dir().join(format!(
@@ -1150,11 +1598,13 @@ mod tests {
             .write_image(&raw16, 16, 16, image::ExtendedColorType::Rgb16)
             .unwrap();
         assert!(
-            decode_png_bytes_to_rgba_fast(&png16_bytes).is_none(),
+            decode_png_bytes_fast(&png16_bytes).is_none(),
             "PNG 16-bit debe delegarse al fallback seguro de `image`"
         );
         fs::write(&path16, &png16_bytes).unwrap();
-        let thumb16 = generate_image_thumb_rgba(&path16, 300, None).expect("fallback image PNG16");
+        let gen16 = generate_image_thumb_rgba(&path16, 300, None).expect("fallback image PNG16");
+        assert!(gen16.is_opaque);
+        let thumb16 = gen16.thumb;
         assert_eq!((thumb16.width, thumb16.height), (16, 16));
         assert_eq!(thumb16.as_rgba_bytes()[0], 255);
         assert_eq!(thumb16.as_rgba_bytes()[3], 255);

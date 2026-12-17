@@ -1,7 +1,11 @@
 [package]
 name = "azuramedia-native"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
+
+[features]
+default = []
+turbojpeg = ["dep:turbojpeg"]
 
 [dependencies]
 slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "raw-window-handle-06", "accessibility", "compat-1-2"] }
@@ -19,6 +23,7 @@ zune-jpeg = "0.5"
 zune-png = "0.5"
 jpeg-decoder = { version = "0.3", default-features = false }
 jpeg-encoder = "0.6"
+turbojpeg = { version = "1", optional = true, features = ["require-simd"] }
 fast_image_resize = "5"
 kamadak-exif = "0.5"
 rfd = "0.15"
